@@ -241,6 +241,20 @@ object FirebaseVaultClient {
         }
     }
 
+    suspend fun deleteWorkerSnapshot(
+        baseUrl: String,
+        passcode: String,
+        deviceId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val safeDevId = sanitizeKey(deviceId)
+        val url = buildEndpoint(baseUrl, passcode, "workers/$safeDevId")
+            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
+        runCatching {
+            request("DELETE", url, null)
+            Unit
+        }
+    }
+
     suspend fun enqueueCommand(
         baseUrl: String,
         passcode: String,

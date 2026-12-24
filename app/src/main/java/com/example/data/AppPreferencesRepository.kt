@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.provider.Settings
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -13,6 +14,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.UUID
 
 private val Context.iceCreamDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -64,6 +66,22 @@ class AppPreferencesRepository(private val context: Context) {
         parseVaultEntries(prefs[Keys.VAULT_ENTRIES])
     }
 
+    private fun buildStableDeviceId(): String {
+        val androidId = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty().trim()
+        if (androidId.isNotEmpty() && androidId != "9774d56d682e549c") {
+            val hash = runCatching {
+                MessageDigest.getInstance("SHA-256")
+                    .digest(androidId.toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) }
+                    .take(12)
+            }.getOrNull()
+            if (!hash.isNullOrBlank()) return "dev-$hash"
+        }
+        return "dev-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+    }
+
     suspend fun ensureDeviceId(): String {
         var resolved = ""
         context.iceCreamDataStore.edit { prefs ->
@@ -71,7 +89,7 @@ class AppPreferencesRepository(private val context: Context) {
             if (existing.isNotEmpty()) {
                 resolved = existing
             } else {
-                val created = "dev-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                val created = buildStableDeviceId()
                 prefs[Keys.DEVICE_ID] = created
                 resolved = created
             }

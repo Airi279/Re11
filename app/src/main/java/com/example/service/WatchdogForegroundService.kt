@@ -1432,10 +1432,10 @@ class WatchdogForegroundService : Service() {
 
                 WatchdogRuntimeHub.addLog(
                     "START",
-                    "เริ่มเปิดรอบแรก ${enabled.size} จอ (จัดพิกัดแบบ RoyXer • หน่วง ${settings.launchDelaySec} วิ)"
+                    "เริ่มเปิดทั้งหมด ${enabled.size} จอ (จัดพิกัดหน้าต่าง • หน่วง ${settings.launchDelaySec} วิ)"
                 )
 
-                // Pass 1: open every clone once so App Cloner initializes its XML and settles in landscape
+                // Single clean launch pass per clone (avoids unnecessary second restart)
                 enabled.forEachIndexed { index, account ->
                     val slotBounds = gridBounds.getOrNull(index)
                     launchCloneSafe(
@@ -1450,33 +1450,6 @@ class WatchdogForegroundService : Service() {
                     if (index < enabled.lastIndex) {
                         delay(settings.launchDelaySec * 1000L)
                     }
-                }
-
-                // Pass 2: one-time restart & re-tile after first open so every clone reloads fresh bounds without Freeform
-                if (rooted && settings.autoTileWindows) {
-                    delay(2000L)
-                    RootHelper.disableFreeformWindowSupport()
-                    RootHelper.clearStuckFreeformTasks(enabledPkgs, removeStacks = true)
-                    gridBounds = RootHelper.computeGridBounds(applicationContext, enabled.size, forceLandscape = true)
-                    WatchdogRuntimeHub.addLog(
-                        "TILE",
-                        "เปิดรอบแรกเสร็จแล้ว -> รีสตาร์ทจัดเรียงพิกัดใหม่ทั้งหมด ${enabled.size} จอ"
-                    )
-                    enabled.forEachIndexed { index, account ->
-                        launchCloneSafe(
-                            account = account,
-                            isAutoRejoin = false,
-                            settings = settings,
-                            freeformBounds = gridBounds.getOrNull(index),
-                            rooted = rooted
-                        )
-                        pushOverlayRowsSnapshot()
-
-                        if (index < enabled.lastIndex) {
-                            delay(1200L)
-                        }
-                    }
-                    RootHelper.clearStuckFreeformTasks(enabledPkgs, removeStacks = false)
                 }
                 pushOverlayRowsSnapshot()
             } finally {

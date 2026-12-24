@@ -329,6 +329,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onRemoteLogoutSlot = viewModel::remoteLogoutSlot,
                             onRemoteStartAll = viewModel::remoteStartAll,
                             onRemoteStopAll = viewModel::remoteStopAll,
+                            onDeleteWorker = viewModel::removeWorkerSnapshot,
                             onFulfillWorkerRequest = viewModel::fulfillWorkerRequest,
                             onSendKeyReply = viewModel::sendKeyReply,
                             onCopyKeyLink = viewModel::copyKeyLinkToClipboard,

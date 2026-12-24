@@ -951,8 +951,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else null
 
         if (workersRes.isSuccess && (accountsRes == null || accountsRes.isSuccess)) {
-            WatchdogRuntimeHub.setSyncStatusText("ซิงก์ล่าสุดแล้ว • ${workers.size} เครื่องคลาวด์")
-            if (showFeedback) emitMessage("ซิงก์ข้อมูลจากห้องส่วนตัวสำเร็จ (${workers.size} เครื่องคลาวด์)")
+            val nowMs = System.currentTimeMillis()
+            val onlineCount = workers.count { (nowMs - it.updatedAtMs) < 5 * 60_000L }
+            val offlineCount = (workers.size - onlineCount).coerceAtLeast(0)
+            val countLabel = if (offlineCount > 0) {
+                "ออนไลน์ $onlineCount เครื่อง (เก่า/ออฟไลน์ $offlineCount)"
+            } else {
+                "ออนไลน์ $onlineCount เครื่องคลาวด์"
+            }
+            WatchdogRuntimeHub.setSyncStatusText("ซิงก์ล่าสุดแล้ว • $countLabel")
+            if (showFeedback) emitMessage("ซิงก์ข้อมูลสำเร็จ ($countLabel)")
             if (s.deviceMode == DeviceMode.MASTER && s.autoSendOnRequest && hasCookieRequest) {
                 autoFulfillRequestedWorkers(s, workers)
             }
@@ -961,6 +969,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?: accountsRes?.exceptionOrNull()?.message
                 ?: "unknown"
             emitMessage("ซิงก์ไม่สำเร็จ: $err")
+        }
+    }
+
+    fun removeWorkerSnapshot(deviceId: String, deviceName: String) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาตั้งค่าห้องซิงก์ Firebase ก่อนลบเครื่องคลาวด์")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.deleteWorkerSnapshot(s.firebaseDbUrl, s.syncPasscode, deviceId)
+                    .onSuccess {
+                        val updated = workerSnapshots.value.filterNot { it.deviceId == deviceId }
+                        WatchdogRuntimeHub.setWorkerSnapshots(updated)
+                        emitMessage("ลบรายการเก่า $deviceName ออกแล้ว")
+                    }
+                    .onFailure { err ->
+                        emitMessage("ลบไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
@@ -1116,11 +1148,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวในหน้าตั้งค่าก่อนส่งเข้าคลาวด์")
                 return@launch
             }
+            val nowMs = System.currentTimeMillis()
             val workers = workerSnapshots.value
+            val onlineWorkers = workers.filter { (nowMs - it.updatedAtMs) < 5 * 60_000L }
             val chosenWorker = when {
                 !preferredDeviceId.isNullOrBlank() -> workers.firstOrNull { it.deviceId == preferredDeviceId }
-                else -> workers.filter { it.freeSlots > 0 }.maxByOrNull { it.freeSlots }
-                    ?: workers.maxByOrNull { it.updatedAtMs }
+                else -> onlineWorkers.filter { it.freeSlots > 0 }.maxByOrNull { it.freeSlots }
+                    ?: onlineWorkers.maxByOrNull { it.updatedAtMs }
             }
             val targetId = chosenWorker?.deviceId ?: "ANY"
             val targetLabel = chosenWorker?.deviceName ?: "คลาวด์ที่มีจอว่าง"
@@ -1230,9 +1264,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 emitMessage("ไม่มีคุกกี้ในหมวด 'พร้อมใช้งาน' สำหรับส่งเข้าจอว่าง")
                 return@launch
             }
-            val freeWorkers = workerSnapshots.value.filter { it.freeSlots > 0 }
+            val nowMs = System.currentTimeMillis()
+            val freeWorkers = workerSnapshots.value.filter {
+                (nowMs - it.updatedAtMs) < 5 * 60_000L && it.freeSlots > 0
+            }
             if (freeWorkers.isEmpty()) {
-                emitMessage("ยังไม่พบจอว่างบนคลาวด์ กรุณารอเครื่องฟาร์มซิงก์สถานะเข้ามา")
+                emitMessage("ยังไม่พบจอว่างบนคลาวด์ที่ออนไลน์อยู่")
                 return@launch
             }
 

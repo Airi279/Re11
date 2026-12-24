@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Key
@@ -113,6 +114,7 @@ fun MasterDashboardScreen(
     onRemoteLogoutSlot: (String, String, String) -> Unit,
     onRemoteStartAll: (String, String) -> Unit,
     onRemoteStopAll: (String, String) -> Unit,
+    onDeleteWorker: (String, String) -> Unit = { _, _ -> },
     onFulfillWorkerRequest: (WorkerStatusSnapshot) -> Unit,
     onSendKeyReply: (KeyRequest, String) -> Unit = { _, _ -> },
     onCopyKeyLink: (String) -> Unit = {},
@@ -133,11 +135,17 @@ fun MasterDashboardScreen(
     val verifyEntries = remember(vaultEntries) {
         vaultEntries.filter { it.category == VaultCategory.NEED_VERIFY }
     }
-    val totalActiveSlots = remember(workers, farmingEntries) {
-        val workerActive = workers.sumOf { it.activeSlots }
-        if (workers.isNotEmpty()) workerActive else farmingEntries.size
+    val onlineWorkers = remember(workers, nowMs) {
+        workers.filter { (nowMs - it.updatedAtMs) < 5 * 60_000L }
     }
-    val totalFreeSlots = remember(workers) { workers.sumOf { it.freeSlots } }
+    val offlineWorkers = remember(workers, nowMs) {
+        workers.filterNot { (nowMs - it.updatedAtMs) < 5 * 60_000L }
+    }
+    val totalActiveSlots = remember(onlineWorkers, farmingEntries) {
+        val workerActive = onlineWorkers.sumOf { it.activeSlots }
+        if (onlineWorkers.isNotEmpty()) workerActive else farmingEntries.size
+    }
+    val totalFreeSlots = remember(onlineWorkers) { onlineWorkers.sumOf { it.freeSlots } }
 
     LazyColumn(
         modifier = modifier
@@ -208,7 +216,12 @@ fun MasterDashboardScreen(
                                 color = EmeraldPrimary
                             )
                             Text(
-                                text = "จอว่างทั้งหมด $totalFreeSlots จอ • ออนไลน์ ${workers.count { nowMs - it.updatedAtMs < 5 * 60_000L }}/${workers.size} เครื่อง",
+                                text = buildString {
+                                    append("จอว่างออนไลน์ $totalFreeSlots จอ • ออนไลน์ ${onlineWorkers.size} เครื่อง")
+                                    if (offlineWorkers.isNotEmpty()) {
+                                        append(" (เก่า/ออฟไลน์ ${offlineWorkers.size})")
+                                    }
+                                },
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                                 color = CyanSecondary,
                                 maxLines = 1,
@@ -476,7 +489,11 @@ fun MasterDashboardScreen(
                     .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 4.dp)
             ) {
                 Text(
-                    text = "เครื่องคลาวด์โฟน (${workers.size})",
+                    text = if (offlineWorkers.isNotEmpty()) {
+                        "เครื่องคลาวด์โฟน (${onlineWorkers.size} ออนไลน์ • ${offlineWorkers.size} เก่า/ออฟไลน์)"
+                    } else {
+                        "เครื่องคลาวด์โฟน (${onlineWorkers.size} ออนไลน์)"
+                    },
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary
                 )
@@ -525,6 +542,7 @@ fun MasterDashboardScreen(
                         onFulfillRequest = { onFulfillWorkerRequest(worker) },
                         onStartWorker = { onRemoteStartAll(worker.deviceId, worker.deviceName) },
                         onStopWorker = { onRemoteStopAll(worker.deviceId, worker.deviceName) },
+                        onDeleteWorker = { onDeleteWorker(worker.deviceId, worker.deviceName) },
                         onRemoteLogoutSlot = { slot ->
                             onRemoteLogoutSlot(worker.deviceId, slot.packageName, slot.entryId)
                         }
@@ -635,6 +653,7 @@ private fun CloudWorkerCard(
     onFulfillRequest: () -> Unit,
     onStartWorker: () -> Unit,
     onStopWorker: () -> Unit,
+    onDeleteWorker: () -> Unit,
     onRemoteLogoutSlot: (WorkerSlotState) -> Unit
 ) {
     val isOnline = (nowMs - worker.updatedAtMs) < 5 * 60_000L
@@ -654,7 +673,7 @@ private fun CloudWorkerCard(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = worker.deviceName,
+                    text = if (isOnline) worker.deviceName else "${worker.deviceName} • ออฟไลน์",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary,
                     maxLines = 1,
@@ -664,16 +683,30 @@ private fun CloudWorkerCard(
                     text = buildString {
                         append("ว่าง ${worker.freeSlots} จอ • รัน ${worker.activeSlots}/${worker.totalSlots}")
                         if (worker.requestedSlots > 0) append(" • ขอคุกกี้ ${worker.requestedSlots} ใบ")
+                        if (!isOnline) append(" • ID: ${worker.deviceId.takeLast(6)}")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = when {
+                        !isOnline -> TextMuted
                         worker.requestedSlots > 0 -> AmberWarning
                         worker.freeSlots > 0 -> CyanSecondary
                         else -> TextSecondary
                     }
                 )
             }
-            if (worker.freeSlots > 0 && canDeploy) {
+            if (!isOnline) {
+                IconButton(
+                    onClick = onDeleteWorker,
+                    enabled = !isBusy,
+                    modifier = Modifier.testTag("master_delete_${worker.deviceId}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "ลบรายการเครื่องเก่า",
+                        tint = CrimsonError
+                    )
+                }
+            } else if (worker.freeSlots > 0 && canDeploy) {
                 CaramelPillButton(
                     text = if (worker.requestedSlots > 0) "ส่ง ${worker.requestedSlots} ใบ" else "ส่งเข้า",
                     icon = Icons.Rounded.RocketLaunch,
