@@ -1439,12 +1439,13 @@ class WatchdogForegroundService : Service() {
                 }
 
                 if (rooted && settings.autoTileWindows) {
-                    RootHelper.enableFreeformWindowSupport()
+                    RootHelper.forceLandscapeOrientation()
+                    delay(300L)
                 }
 
                 // Compute FULL grid up front so Screen 1 leaves exact room for Screen 2, Screen 3, ..., Screen N
                 val gridBounds = if (settings.autoTileWindows) {
-                    RootHelper.computeGridBounds(applicationContext, enabled.size)
+                    RootHelper.computeGridBounds(applicationContext, enabled.size, forceLandscape = true)
                 } else emptyList()
 
                 WatchdogRuntimeHub.addLog(
@@ -1561,6 +1562,9 @@ class WatchdogForegroundService : Service() {
         rooted: Boolean
     ): Boolean {
         val shouldTile = rooted && settings.autoTileWindows && freeformBounds != null
+        if (shouldTile && !WatchdogRuntimeHub.isLaunchingAll.value) {
+            RootHelper.forceLandscapeOrientation()
+        }
         val appliedFloatingXml = if (shouldTile && freeformBounds != null) {
             RootHelper.applyAppClonerFloatingBounds(
                 context = applicationContext,

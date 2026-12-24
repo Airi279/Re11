@@ -6,7 +6,6 @@ import android.database.sqlite.SQLiteDatabase
 import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
-import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.WindowManager
@@ -103,6 +102,19 @@ object RootHelper {
         return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
     }
 
+    /**
+     * Locks the device display rotation to landscape (90°) via Root so floating clones
+     * and grid coordinates always match landscape orientation on Cloud Phones.
+     */
+    fun forceLandscapeOrientation(): Boolean {
+        val cmd = listOf(
+            "settings put system accelerometer_rotation 0",
+            "settings put system user_rotation 1",
+            "wm set-user-rotation lock 1 >/dev/null 2>&1 || true"
+        ).joinToString("; ")
+        return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+    }
+
     private const val LAYOUT_GAP_PX = 8
     private const val LAYOUT_TARGET_ASPECT = 1.25
     private const val LAYOUT_MIN_CELL_W = 80
@@ -124,8 +136,10 @@ object RootHelper {
      * Reads real screen dimensions using WindowManager first, then falls back to `wm size`
      * + `dumpsys input` SurfaceOrientation (swapping W/H on 90°/270° rotation), matching RoyXer.
      */
-    private fun readDisplaySize(context: Context): Pair<Int, Int> {
+    private fun readDisplaySize(context: Context, forceLandscape: Boolean = true): Pair<Int, Int> {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        var width = 0
+        var height = 0
         if (wm != null) {
             val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val b = wm.maximumWindowMetrics.bounds
@@ -143,25 +157,41 @@ object RootHelper {
                     dm.widthPixels to dm.heightPixels
                 }
             }
-            if (w >= 100 && h >= 100) return w to h
-        }
-
-        val wmRes = runSuCommand("wm size", timeoutSec = 5L)
-        var parsedW = 0
-        var parsedH = 0
-        if (wmRes.exitCode == 0 && wmRes.output.isNotBlank()) {
-            WM_SIZE_REGEX.findAll(wmRes.output).forEach { m ->
-                parsedW = m.groupValues[1].toIntOrNull() ?: parsedW
-                parsedH = m.groupValues[2].toIntOrNull() ?: parsedH
+            if (w >= 100 && h >= 100) {
+                width = w
+                height = h
             }
         }
-        if (parsedW < 100 || parsedH < 100) return 1080 to 1920
 
-        val inputRes = runSuCommand("dumpsys input", timeoutSec = 5L)
-        val orientation = if (inputRes.exitCode == 0) {
-            SURFACE_ORIENTATION_REGEX.find(inputRes.output)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        } else 0
-        return if (orientation % 2 == 1) parsedH to parsedW else parsedW to parsedH
+        if (width < 100 || height < 100) {
+            val wmRes = runSuCommand("wm size", timeoutSec = 5L)
+            var parsedW = 0
+            var parsedH = 0
+            if (wmRes.exitCode == 0 && wmRes.output.isNotBlank()) {
+                WM_SIZE_REGEX.findAll(wmRes.output).forEach { m ->
+                    parsedW = m.groupValues[1].toIntOrNull() ?: parsedW
+                    parsedH = m.groupValues[2].toIntOrNull() ?: parsedH
+                }
+            }
+            if (parsedW >= 100 && parsedH >= 100) {
+                val inputRes = runSuCommand("dumpsys input", timeoutSec = 5L)
+                val orientation = if (inputRes.exitCode == 0) {
+                    SURFACE_ORIENTATION_REGEX.find(inputRes.output)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                } else 0
+                if (orientation % 2 == 1) {
+                    width = parsedH
+                    height = parsedW
+                } else {
+                    width = parsedW
+                    height = parsedH
+                }
+            } else {
+                width = 1080
+                height = 1920
+            }
+        }
+
+        return if (forceLandscape && width < height) height to width else width to height
     }
 
     private fun readSafeVerticalInsets(context: Context): Pair<Int, Int> {
@@ -177,9 +207,6 @@ object RootHelper {
         if (navId > 0) {
             safeBottom = res.getDimensionPixelSize(navId)
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)) {
-            safeBottom += dpToPx(context, 128) + LAYOUT_GAP_PX
-        }
         return safeTop.coerceAtLeast(0) to safeBottom.coerceAtLeast(0)
     }
 
@@ -188,10 +215,14 @@ object RootHelper {
      * 8px gap, status/nav (+ overlay reserve when permitted), minimizing
      * `2.0 * emptySlotRatio + |ln((cellW / cellH) / 1.25)|`.
      */
-    fun computeGridBounds(context: Context, count: Int): List<Rect> {
+    fun computeGridBounds(
+        context: Context,
+        count: Int,
+        forceLandscape: Boolean = true
+    ): List<Rect> {
         if (count <= 0) return emptyList()
         val safeCount = count.coerceAtMost(100)
-        val (screenW, screenH) = readDisplaySize(context)
+        val (screenW, screenH) = readDisplaySize(context, forceLandscape = forceLandscape)
         val (safeTop, safeBottom) = readSafeVerticalInsets(context)
         return computeGridBoundsForDisplay(screenW, screenH, safeCount, safeTop, safeBottom)
     }
@@ -594,7 +625,17 @@ object RootHelper {
             )
         }
 
-        val gridBounds = computeGridBounds(context, packageNames.size)
+        forceLandscapeOrientation()
+        kotlinx.coroutines.delay(250L)
+        val (screenW, screenH) = readDisplaySize(context, forceLandscape = true)
+        val (safeTop, safeBottom) = readSafeVerticalInsets(context)
+        val gridBounds = computeGridBoundsForDisplay(
+            screenW,
+            screenH,
+            packageNames.size.coerceAtMost(100),
+            safeTop,
+            safeBottom
+        )
         var xmlArranged = 0
         var skippedXmlRunning = 0
         val freeformFallback = mutableListOf<Pair<String, Rect>>()
@@ -648,12 +689,12 @@ object RootHelper {
             xmlArranged > 0 && freeformTiled == 0 -> WindowTileResult(
                 true,
                 xmlArranged,
-                "จัดเรียงหน้าต่างแบบ RoyXer (App Cloner XML) แล้ว $xmlArranged/${packageNames.size} จอ • จะใช้งานตามพิกัดเมื่อเปิดเกมใหม่"
+                "จัดเรียงหน้าต่างแบบ RoyXer (App Cloner XML บน ${screenW}×${screenH}) แล้ว $xmlArranged/${packageNames.size} จอ • จะใช้งานตามพิกัดเมื่อเปิดเกมใหม่"
             )
             totalArranged > 0 -> WindowTileResult(
                 true,
                 totalArranged,
-                "จัดเรียงหน้าต่างแล้ว $totalArranged/${packageNames.size} จอ (XML $xmlArranged • Freeform $freeformTiled)"
+                "จัดเรียงหน้าต่างบน ${screenW}×${screenH} แล้ว $totalArranged/${packageNames.size} จอ (XML $xmlArranged • Freeform $freeformTiled)"
             )
             foundTasks == 0 -> WindowTileResult(
                 false,
