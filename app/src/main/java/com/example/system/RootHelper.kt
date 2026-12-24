@@ -817,12 +817,16 @@ object RootHelper {
         extractTaskIdsByPackage(listOf(packageName))[packageName]
 
     private val WINDOWING_MODE_REGEX = Regex("""\bwindowingMode=(\d+)""")
+    private val STACK_HEADER_REGEX = Regex("""^Stack #(\d+):""")
+    private val ANDROID10_TASK_ID_REGEX = Regex("""\bTask id #(\d+)""")
 
     /**
-     * Resets any clone task currently stuck in Android Freeform windowingMode (5 / mode=freeform)
-     * back to fullscreen (1) so Android removes the white caption bar (`[] ×`).
+     * Clears clone tasks/stacks stuck in Android Freeform (`mode=freeform`, `mWindowingMode=freeform`,
+     * or `windowingMode=5`) so Android removes the white caption bar (`[] ×`).
+     * When [removeStacks] is true (use before launch/re-tile), stale freeform stacks belonging to
+     * target clone packages are removed via `am stack remove` so Android cannot recycle old bounds.
      */
-    fun clearStuckFreeformTasks(packageNames: List<String>): Int {
+    fun clearStuckFreeformTasks(packageNames: List<String>, removeStacks: Boolean = false): Int {
         val valid = packageNames.filter { isValidPackageName(it) }.distinct()
         if (valid.isEmpty()) return 0
         val dump = runSuCommand("dumpsys activity activities", timeoutSec = 8L)
@@ -830,48 +834,110 @@ object RootHelper {
 
         val targets = valid.associateWith { buildPackageBoundaryRegex(it) }
         val freeformTaskIds = linkedSetOf<Int>()
+        val freeformStackIds = linkedSetOf<Int>()
+        var fullscreenStackId: Int? = null
+
+        var currentStackId: Int? = null
+        var isHomeStack = false
+        var isFreeformStack = false
+        var stackMatchesTarget = false
+
         var currentTaskId: Int? = null
         var isHomeTask = false
         var isFreeformTask = false
-        var matchesTarget = false
+        var taskMatchesTarget = false
 
         fun flushCurrentTask() {
             val tid = currentTaskId ?: return
-            if (!isHomeTask && isFreeformTask && matchesTarget) {
+            if (!isHomeTask && !isHomeStack && (isFreeformTask || isFreeformStack) && taskMatchesTarget) {
                 freeformTaskIds.add(tid)
+            }
+        }
+
+        fun flushCurrentStack() {
+            val sid = currentStackId ?: return
+            if (!isHomeStack && isFreeformStack && stackMatchesTarget) {
+                freeformStackIds.add(sid)
             }
         }
 
         for (rawLine in dump.output.lineSequence()) {
             val trimmed = rawLine.trim()
-            if (trimmed.contains("Task{") || trimmed.startsWith("* Task") || trimmed.contains("taskId=")) {
-                val id = STRICT_TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val stackMatch = STACK_HEADER_REGEX.find(trimmed)
+            if (stackMatch != null) {
+                flushCurrentTask()
+                flushCurrentStack()
+                val sid = stackMatch.groupValues[1].toIntOrNull()
+                currentStackId = sid
+                isHomeStack = trimmed.contains("type=home", ignoreCase = true)
+                isFreeformStack = trimmed.contains("mode=freeform", ignoreCase = true)
+                stackMatchesTarget = false
+                if (!isHomeStack &&
+                    trimmed.contains("type=standard", ignoreCase = true) &&
+                    trimmed.contains("mode=fullscreen", ignoreCase = true) &&
+                    sid != null && sid > 0 && fullscreenStackId == null
+                ) {
+                    fullscreenStackId = sid
+                }
+                currentTaskId = null
+                isHomeTask = false
+                isFreeformTask = false
+                taskMatchesTarget = false
+                continue
+            }
+
+            val isTaskHeader = trimmed.contains("Task{") ||
+                trimmed.startsWith("* Task") ||
+                trimmed.contains("Task id #") ||
+                trimmed.contains("taskId=")
+            if (isTaskHeader) {
+                val id = ANDROID10_TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: STRICT_TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
                     ?: TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 if (id != null && id > 0 && id != currentTaskId) {
                     flushCurrentTask()
                     currentTaskId = id
                     isHomeTask = trimmed.contains("type=home", ignoreCase = true)
-                    isFreeformTask = false
-                    matchesTarget = false
+                    isFreeformTask = isFreeformStack
+                    taskMatchesTarget = false
                 }
             }
-            if (currentTaskId == null) continue
-            val mode = WINDOWING_MODE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            if (mode == 5 || trimmed.contains("mode=freeform", ignoreCase = true)) {
-                isFreeformTask = true
+
+            val modeNum = WINDOWING_MODE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val hasFreeformFlag = modeNum == 5 ||
+                trimmed.contains("mode=freeform", ignoreCase = true) ||
+                trimmed.contains("mWindowingMode=freeform", ignoreCase = true)
+            if (hasFreeformFlag) {
+                if (currentTaskId == null) isFreeformStack = true else isFreeformTask = true
             }
-            if (!matchesTarget && targets.values.any { it.containsMatchIn(trimmed) }) {
-                matchesTarget = true
+
+            if (targets.values.any { it.containsMatchIn(trimmed) }) {
+                if (currentStackId != null) stackMatchesTarget = true
+                if (currentTaskId != null) taskMatchesTarget = true
             }
         }
         flushCurrentTask()
+        flushCurrentStack()
 
-        if (freeformTaskIds.isEmpty()) return 0
-        val cmd = freeformTaskIds.joinToString("; ") { tid ->
-            "(am task set-windowing-mode $tid 1 >/dev/null 2>&1 || cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1 || true)"
+        if (freeformTaskIds.isEmpty() && freeformStackIds.isEmpty()) return 0
+        val cmds = mutableListOf<String>()
+        if (removeStacks) {
+            freeformStackIds.forEach { sid ->
+                cmds.add("(am stack remove $sid >/dev/null 2>&1 || cmd activity stack remove $sid >/dev/null 2>&1 || true)")
+            }
+        } else {
+            val fsId = fullscreenStackId
+            freeformTaskIds.forEach { tid ->
+                val movePart = if (fsId != null) {
+                    "am stack move-task $tid $fsId true >/dev/null 2>&1 || "
+                } else ""
+                cmds.add("(${movePart}am task set-windowing-mode $tid 1 >/dev/null 2>&1 || cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1 || true)")
+            }
         }
-        runSuCommand(cmd, timeoutSec = 8L)
-        return freeformTaskIds.size
+        if (cmds.isNotEmpty()) {
+            runSuCommand(cmds.joinToString("; "), timeoutSec = 8L)
+        }
+        return if (removeStacks) freeformStackIds.size + freeformTaskIds.size else freeformTaskIds.size
     }
 
     /**
@@ -894,9 +960,9 @@ object RootHelper {
             )
         }
 
-        // Always turn off Android Freeform global flags and clear any tasks stuck in mode 5
+        // Always turn off Android Freeform global flags and remove stale freeform stacks before re-tiling
         disableFreeformWindowSupport()
-        clearStuckFreeformTasks(packageNames)
+        clearStuckFreeformTasks(packageNames, removeStacks = arrangeAppClonerXml)
         if (arrangeAppClonerXml) {
             lockLandscapeOnce()
             kotlinx.coroutines.delay(350L)

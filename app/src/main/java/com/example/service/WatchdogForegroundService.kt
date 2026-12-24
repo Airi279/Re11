@@ -1417,23 +1417,25 @@ class WatchdogForegroundService : Service() {
                     DeltaKeyHelper.grantBackgroundClipboardPermission(applicationContext.packageName)
                 }
 
+                val enabledPkgs = enabled.map { it.packageName }
                 if (rooted && settings.autoTileWindows) {
                     RootHelper.disableFreeformWindowSupport()
-                    RootHelper.clearStuckFreeformTasks(enabled.map { it.packageName })
+                    RootHelper.clearStuckFreeformTasks(enabledPkgs, removeStacks = true)
                     RootHelper.lockLandscapeOnce()
-                    delay(500L)
+                    delay(700L)
                 }
 
                 // Compute FULL landscape grid up front (RoyXer XML method, no Freeform)
-                val gridBounds = if (settings.autoTileWindows) {
+                var gridBounds = if (settings.autoTileWindows) {
                     RootHelper.computeGridBounds(applicationContext, enabled.size, forceLandscape = true)
                 } else emptyList()
 
                 WatchdogRuntimeHub.addLog(
                     "START",
-                    "เริ่มเปิดทีละจอทั้งหมด ${enabled.size} จอ (จัดพิกัดแบบ RoyXer • หน่วง ${settings.launchDelaySec} วิ)"
+                    "เริ่มเปิดรอบแรก ${enabled.size} จอ (จัดพิกัดแบบ RoyXer • หน่วง ${settings.launchDelaySec} วิ)"
                 )
 
+                // Pass 1: open every clone once so App Cloner initializes its XML and settles in landscape
                 enabled.forEachIndexed { index, account ->
                     val slotBounds = gridBounds.getOrNull(index)
                     launchCloneSafe(
@@ -1448,6 +1450,33 @@ class WatchdogForegroundService : Service() {
                     if (index < enabled.lastIndex) {
                         delay(settings.launchDelaySec * 1000L)
                     }
+                }
+
+                // Pass 2: one-time restart & re-tile after first open so every clone reloads fresh bounds without Freeform
+                if (rooted && settings.autoTileWindows) {
+                    delay(2000L)
+                    RootHelper.disableFreeformWindowSupport()
+                    RootHelper.clearStuckFreeformTasks(enabledPkgs, removeStacks = true)
+                    gridBounds = RootHelper.computeGridBounds(applicationContext, enabled.size, forceLandscape = true)
+                    WatchdogRuntimeHub.addLog(
+                        "TILE",
+                        "เปิดรอบแรกเสร็จแล้ว -> รีสตาร์ทจัดเรียงพิกัดใหม่ทั้งหมด ${enabled.size} จอ"
+                    )
+                    enabled.forEachIndexed { index, account ->
+                        launchCloneSafe(
+                            account = account,
+                            isAutoRejoin = false,
+                            settings = settings,
+                            freeformBounds = gridBounds.getOrNull(index),
+                            rooted = rooted
+                        )
+                        pushOverlayRowsSnapshot()
+
+                        if (index < enabled.lastIndex) {
+                            delay(1200L)
+                        }
+                    }
+                    RootHelper.clearStuckFreeformTasks(enabledPkgs, removeStacks = false)
                 }
                 pushOverlayRowsSnapshot()
             } finally {
@@ -1539,6 +1568,10 @@ class WatchdogForegroundService : Service() {
         )
         result.onSuccess { msg ->
             WatchdogRuntimeHub.addLog(account.packageName, msg, isError = false)
+            if (rooted && settings.autoTileWindows) {
+                delay(600L)
+                RootHelper.clearStuckFreeformTasks(listOf(account.packageName))
+            }
         }.onFailure { err ->
             WatchdogRuntimeHub.addLog(
                 account.packageName,
