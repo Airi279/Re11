@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_cocoa">#160D09</color>
+    <color name="surface_chocolate">#2A1811</color>
+    <color name="accent_caramel">#E09145</color>
+    <color name="accent_caramel_deep">#B86B28</color>
+    <color name="accent_vanilla">#FFF8E7</color>
+    <color name="accent_mint">#4ADE80</color>
+    <color name="accent_strawberry">#FB7185</color>
+</resources>

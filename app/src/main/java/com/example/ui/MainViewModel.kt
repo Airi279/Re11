@@ -1,0 +1,1491 @@
+package com.example.ui
+
+import android.Manifest
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.AppPreferencesRepository
+import com.example.data.AutoexecFolderInfo
+import com.example.data.CheckMethod
+import com.example.data.CloneAccount
+import com.example.data.CookieCopyFormat
+import com.example.data.DeviceMode
+import com.example.data.KeyReply
+import com.example.data.KeyRequest
+import com.example.data.RemoteCloudConfig
+import com.example.data.RemoteCommand
+import com.example.data.VaultAccountEntry
+import com.example.data.VaultCategory
+import com.example.data.WatchdogSettings
+import com.example.data.WorkerStatusSnapshot
+import com.example.service.WatchdogForegroundService
+import com.example.service.WatchdogRuntimeHub
+import com.example.system.AutoexecInstaller
+import com.example.system.CookieParser
+import com.example.system.CookieValidator
+import com.example.system.DeltaKeyHelper
+import com.example.system.FirebaseVaultClient
+import com.example.system.RobloxLauncher
+import com.example.system.RootHelper
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val repository = AppPreferencesRepository(appContext)
+
+    val settings: StateFlow<WatchdogSettings> = repository.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), WatchdogSettings())
+
+    val accounts: StateFlow<List<CloneAccount>> = repository.accountsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val vaultEntries: StateFlow<List<VaultAccountEntry>> = repository.vaultEntriesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val workerSnapshots = WatchdogRuntimeHub.workerSnapshots
+    val keyRequests = WatchdogRuntimeHub.keyRequests
+    val syncStatusText = WatchdogRuntimeHub.syncStatusText
+
+    val isWatchdogRunning = WatchdogRuntimeHub.isWatchdogRunning
+    val isServerRunning = WatchdogRuntimeHub.isServerRunning
+    val isRooted = WatchdogRuntimeHub.isRooted
+    val isLaunchingAll = WatchdogRuntimeHub.isLaunchingAll
+    val runtimeStates = WatchdogRuntimeHub.runtimeStates
+    val logs = WatchdogRuntimeHub.logs
+    val activeCheckLabel = WatchdogRuntimeHub.activeCheckLabel
+    val activeCheckTimeMs = WatchdogRuntimeHub.activeCheckTimeMs
+    val isOverlayShowing = WatchdogRuntimeHub.isOverlayShowing
+
+    private val _nowMs = MutableStateFlow(System.currentTimeMillis())
+    val nowMs: StateFlow<Long> = _nowMs.asStateFlow()
+
+    private val _autoexecFolders = MutableStateFlow<List<AutoexecFolderInfo>>(emptyList())
+    val autoexecFolders: StateFlow<List<AutoexecFolderInfo>> = _autoexecFolders.asStateFlow()
+
+    private val _hasAllFilesAccess = MutableStateFlow(AutoexecInstaller.hasAllFilesAccess())
+    val hasAllFilesAccess: StateFlow<Boolean> = _hasAllFilesAccess.asStateFlow()
+
+    // Per-device cooldown so Master won't double-send while Worker is booting/consuming deliveries
+    private val lastAutoFulfillByDevice = mutableMapOf<String, Long>()
+    private val autoFulfillCooldownMs = 35_000L
+
+    private val _hasOverlayPermission = MutableStateFlow(checkOverlayPermission())
+    val hasOverlayPermission: StateFlow<Boolean> = _hasOverlayPermission.asStateFlow()
+
+    private val _hasNotificationPermission = MutableStateFlow(checkNotificationPermission())
+    val hasNotificationPermission: StateFlow<Boolean> = _hasNotificationPermission.asStateFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            val initialSettings = repository.settingsFlow.first()
+            if (initialSettings.deviceMode == DeviceMode.WORKER) {
+                refreshRootStatus()
+                scanRobloxClones(autoTriggered = true)
+            } else if (initialSettings.isSyncConfigured) {
+                syncVaultAndWorkersInternal(initialSettings, showFeedback = false)
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                _nowMs.value = System.currentTimeMillis()
+                delay(1000L)
+            }
+        }
+        // Lightweight 5s auto-poll when in Master Mode and Firebase sync is configured
+        viewModelScope.launch {
+            while (isActive) {
+                val s = repository.settingsFlow.first()
+                if (s.deviceMode == DeviceMode.MASTER && s.isSyncConfigured) {
+                    syncVaultAndWorkersInternal(s, showFeedback = false)
+                }
+                delay(5_000L)
+            }
+        }
+    }
+
+    private fun checkOverlayPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(appContext)
+
+    private fun checkNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+
+    fun refreshRootStatus() {
+        viewModelScope.launch {
+            val rooted = RootHelper.isRooted()
+            WatchdogRuntimeHub.setRooted(rooted)
+        }
+    }
+
+    fun refreshPermissionStates() {
+        _hasAllFilesAccess.value = AutoexecInstaller.hasAllFilesAccess()
+        _hasOverlayPermission.value = checkOverlayPermission()
+        _hasNotificationPermission.value = checkNotificationPermission()
+        refreshAutoexecFolders()
+        if (isWatchdogRunning.value) {
+            WatchdogForegroundService.refreshOverlay(appContext)
+        }
+    }
+
+    fun refreshAutoexecFolders() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            _autoexecFolders.value = AutoexecInstaller.scanFolders(
+                appContext,
+                s.customAutoexecPaths,
+                s.safTreeUris
+            )
+        }
+    }
+
+    // --- Watchdog Service & Window Tiling Actions ---
+
+    fun toggleWatchdog() {
+        if (isWatchdogRunning.value) {
+            WatchdogForegroundService.stopWatchdog(appContext)
+            emitMessage("สั่งหยุดระบบเฝ้าดู Ice Cream แล้ว")
+        } else {
+            WatchdogForegroundService.startWatchdog(appContext)
+            emitMessage("เริ่มระบบ Local Server :8080, Overlay และ Watchdog แล้ว")
+        }
+    }
+
+    fun startAndLaunchAll(): Boolean {
+        val enabledCount = accounts.value.count { it.enabled }
+        if (enabledCount == 0) {
+            emitMessage("ยังไม่มีตัวโคลนที่เปิดใช้งาน กรุณาไปเพิ่มในแท็บจัดการบัญชี")
+            return false
+        }
+        WatchdogForegroundService.startAndLaunchAll(appContext)
+        return true
+    }
+
+    fun launchAllEnabled() {
+        val enabledCount = accounts.value.count { it.enabled }
+        if (enabledCount == 0) {
+            emitMessage("ยังไม่มีตัวโคลนที่เปิดใช้งาน กรุณาเพิ่มหรือเปิดสวิตช์ในแท็บจัดการบัญชี")
+            return
+        }
+        WatchdogForegroundService.launchAll(appContext)
+        emitMessage("กำลังทยอยเปิดเกมทั้งหมด $enabledCount จอ (พร้อมจัดเรียง & ปรับภาพ/เสียง)...")
+    }
+
+    fun tileAllWindowsNow() {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val enabled = accounts.value.filter { it.enabled }
+                val res = RootHelper.tileCloneWindows(appContext, enabled.map { it.packageName })
+                emitMessage(res.message)
+                WatchdogRuntimeHub.addLog("TILE", res.message, isError = !res.success)
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun rejoinSingle(packageName: String) {
+        WatchdogForegroundService.rejoinSingle(appContext, packageName)
+        emitMessage("กำลังดึง $packageName เข้าเกมใหม่...")
+    }
+
+    fun clearLogs() {
+        WatchdogRuntimeHub.clearLogs()
+    }
+
+    // --- Settings Actions ---
+
+    fun updateCheckInterval(seconds: Int) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(checkIntervalSec = seconds.coerceIn(3, 120)) }
+        }
+    }
+
+    fun updateDisconnectTimeout(seconds: Int) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(disconnectTimeoutSec = seconds.coerceIn(10, 300)) }
+        }
+    }
+
+    fun updateLaunchDelay(seconds: Int) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(launchDelaySec = seconds.coerceIn(1, 60)) }
+        }
+    }
+
+    fun updateCheckMethod(method: CheckMethod) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(checkMethod = method) }
+            emitMessage("เปลี่ยนรูปแบบการเช็กสถานะเรียบร้อยแล้ว")
+        }
+    }
+
+    fun updateEnableOverlay(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(enableOverlay = enabled) }
+            if (isWatchdogRunning.value) {
+                WatchdogForegroundService.refreshOverlay(appContext)
+            }
+            if (enabled && !checkOverlayPermission()) {
+                emitMessage("กรุณากดอนุญาตสิทธิ์แสดงทับแอปอื่น (Overlay) ก่อนใช้งานแถบลอย")
+            }
+        }
+    }
+
+    fun updateAutoTileWindows(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoTileWindows = enabled) }
+            if (enabled) {
+                emitMessage("เปิดจัดขนาดและเรียงหน้าต่างทุกจออัตโนมัติแล้ว")
+            }
+        }
+    }
+
+    fun updateAutoLowGraphics(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoLowGraphics = enabled) }
+        }
+    }
+
+    fun updateAutoMuteAudio(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoMuteAudio = enabled) }
+        }
+    }
+
+    fun updateCustomUserScript(script: String) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(customUserScript = script) }
+        }
+    }
+
+    fun applyRobloxOptimizerNow() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            val list = accounts.value
+            if (list.isEmpty()) {
+                emitMessage("ยังไม่มีตัวโคลนในรายการ")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root — สคริปต์ Lua จะปรับกราฟิก/เสียงให้อัตโนมัติตอนเข้าเกมแทน")
+                    return@launch
+                }
+                var updated = 0
+                list.forEach { acc ->
+                    if (RootHelper.applyRobloxLowGraphicsAndMute(acc.packageName, s.autoLowGraphics, s.autoMuteAudio)) {
+                        updated++
+                    }
+                }
+                emitMessage("ปรับกราฟิกต่ำสุด/ปิดเสียงผ่านไฟล์ระบบสำเร็จ $updated/${list.size} จอ")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun updateCopyFormat(format: CookieCopyFormat) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(copyFormat = format) }
+        }
+    }
+
+    fun addCustomAutoexecPath(rawPath: String) {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(customAutoexecPaths = (it.customAutoexecPaths + trimmed).distinct())
+            }
+            refreshAutoexecFolders()
+            emitMessage("เพิ่มโฟลเดอร์ Autoexec กำหนดเองแล้ว")
+        }
+    }
+
+    fun removeCustomAutoexecPath(path: String) {
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(customAutoexecPaths = it.customAutoexecPaths.filterNot { p -> p == path })
+            }
+            refreshAutoexecFolders()
+        }
+    }
+
+    fun addSafTreeUri(uri: Uri) {
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(safTreeUris = (it.safTreeUris + uri.toString()).distinct())
+            }
+            refreshAutoexecFolders()
+            emitMessage("เพิ่มโฟลเดอร์ผ่าน SAF แล้ว")
+        }
+    }
+
+    fun removeSafTreeUri(uriStr: String) {
+        viewModelScope.launch {
+            repository.updateSettings {
+                it.copy(safTreeUris = it.safTreeUris.filterNot { u -> u == uriStr })
+            }
+            refreshAutoexecFolders()
+        }
+    }
+
+    fun installAutoexecScript() {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val s = repository.settingsFlow.first()
+                val res = AutoexecInstaller.installToAllTargets(
+                    context = appContext,
+                    customPaths = s.customAutoexecPaths,
+                    safTreeUris = s.safTreeUris,
+                    autoLowGraphics = s.autoLowGraphics,
+                    autoMuteAudio = s.autoMuteAudio,
+                    customUserScript = s.customUserScript
+                )
+                _autoexecFolders.value = res.updatedFolders
+                if (res.successCount > 0) {
+                    val customNote = if (s.customUserScript.isNotBlank()) " + สคริปต์ของคุณ" else ""
+                    emitMessage("ติดตั้ง ${AutoexecInstaller.SCRIPT_FILE_NAME}$customNote สำเร็จ ${res.successCount} โฟลเดอร์")
+                } else {
+                    emitMessage("ติดตั้งไม่สำเร็จ กรุณาอนุญาตสิทธิ์พื้นที่จัดเก็บหรือเลือกโฟลเดอร์ผ่าน SAF")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    // --- Account & Cookie Manager Actions ---
+
+    /**
+     * Scans Roblox & renamed clone apps AND automatically installs Autoexec scripts into detected executor folders.
+     */
+    fun scanRobloxClones(autoTriggered: Boolean = false) {
+        viewModelScope.launch {
+            if (!autoTriggered) _isBusy.value = true
+            try {
+                val scanned = withContext(Dispatchers.IO) {
+                    RobloxLauncher.scanInstalledClones(appContext)
+                }
+                var addedCount = 0
+                val s = repository.settingsFlow.first()
+                if (scanned.isNotEmpty()) {
+                    repository.updateAccounts { current ->
+                        val existingMap = current.associateBy { it.packageName }
+                        val merged = current.toMutableList()
+                        for (item in scanned) {
+                            if (!existingMap.containsKey(item.packageName)) {
+                                merged.add(
+                                    item.copy(
+                                        placeId = item.placeId.ifBlank { s.defaultPlaceId },
+                                        vipLink = item.vipLink.ifBlank { s.defaultVipLink }
+                                    )
+                                )
+                                addedCount++
+                            }
+                        }
+                        merged.sortedBy { it.packageName.lowercase() }
+                    }
+                }
+
+                // Auto-install Autoexec scripts automatically when scanning clones / launching app
+                val installRes = AutoexecInstaller.installToAllTargets(
+                    context = appContext,
+                    customPaths = s.customAutoexecPaths,
+                    safTreeUris = s.safTreeUris,
+                    autoLowGraphics = s.autoLowGraphics,
+                    autoMuteAudio = s.autoMuteAudio,
+                    customUserScript = s.customUserScript
+                )
+                _autoexecFolders.value = installRes.updatedFolders
+
+                val cloneSummary = if (scanned.isEmpty()) {
+                    "ไม่พบแอป Roblox หรือตัวโคลนในเครื่อง"
+                } else if (addedCount > 0) {
+                    "พบแอปโคลน ${scanned.size} ตัว (เพิ่มใหม่ $addedCount)"
+                } else {
+                    "พบแอปโคลน ${scanned.size} ตัว (มีครบแล้ว)"
+                }
+                val scriptSummary = if (installRes.successCount > 0) {
+                    " • ใส่สคริปต์ออโต้ ${installRes.successCount} โฟลเดอร์"
+                } else ""
+
+                if (!autoTriggered) {
+                    emitMessage(cloneSummary + scriptSummary)
+                }
+                WatchdogRuntimeHub.addLog(
+                    if (autoTriggered) "AUTO" else "SCAN",
+                    cloneSummary + scriptSummary
+                )
+            } finally {
+                if (!autoTriggered) _isBusy.value = false
+            }
+        }
+    }
+
+    fun toggleSelectAll(selectAll: Boolean) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map { it.copy(selectedForBatch = selectAll) }
+            }
+        }
+    }
+
+    fun toggleAccountSelection(packageName: String) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map {
+                    if (it.packageName == packageName) {
+                        it.copy(selectedForBatch = !it.selectedForBatch)
+                    } else it
+                }
+            }
+        }
+    }
+
+    fun toggleAccountEnabled(packageName: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map {
+                    if (it.packageName == packageName) it.copy(enabled = enabled) else it
+                }
+            }
+        }
+    }
+
+    fun updateAccountTarget(packageName: String, placeId: String, vipLink: String) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.map {
+                    if (it.packageName == packageName) {
+                        it.copy(placeId = placeId.trim(), vipLink = vipLink.trim())
+                    } else it
+                }
+            }
+            emitMessage("บันทึก Place ID / ลิงก์ VIP ของ $packageName แล้ว")
+        }
+    }
+
+    fun batchUpdateTarget(
+        packageNames: List<String>,
+        placeId: String,
+        vipLink: String,
+        clearVip: Boolean = false
+    ) {
+        val cleanPlace = placeId.filter { it.isDigit() }.take(32)
+        val cleanVip = vipLink.trim().take(512)
+        if (cleanPlace.isEmpty() && cleanVip.isEmpty() && !clearVip) {
+            emitMessage("กรุณากรอก Place ID หรือลิงก์ VIP Server ก่อนบันทึก")
+            return
+        }
+        val targetSet = packageNames.toSet()
+        viewModelScope.launch {
+            var savedPlace = ""
+            repository.updateSettings { current ->
+                savedPlace = cleanPlace.ifBlank { current.defaultPlaceId }
+                current.copy(
+                    defaultPlaceId = savedPlace,
+                    defaultVipLink = when {
+                        clearVip -> ""
+                        cleanVip.isNotEmpty() -> cleanVip
+                        else -> current.defaultVipLink
+                    }
+                )
+            }
+            if (targetSet.isNotEmpty()) {
+                repository.updateAccounts { list ->
+                    list.map { acc ->
+                        if (acc.packageName in targetSet) {
+                            acc.copy(
+                                placeId = if (cleanPlace.isNotEmpty()) cleanPlace else acc.placeId,
+                                vipLink = when {
+                                    clearVip -> ""
+                                    cleanVip.isNotEmpty() -> cleanVip
+                                    else -> acc.vipLink
+                                }
+                            )
+                        } else acc
+                    }
+                }
+            }
+            val placeLabel = if (savedPlace.isNotBlank()) "แมพ $savedPlace" else "ลิงก์ VIP"
+            val scopeLabel = if (targetSet.isNotEmpty()) " (${targetSet.size} จอ)" else " (ค่าเริ่มต้น)"
+            emitMessage("บันทึก${placeLabel}ถาวรแล้ว$scopeLabel")
+        }
+    }
+
+    fun removeAccount(packageName: String) {
+        viewModelScope.launch {
+            repository.updateAccounts { list ->
+                list.filterNot { it.packageName == packageName }
+            }
+            WatchdogRuntimeHub.removePackage(packageName)
+            emitMessage("ลบรายการ $packageName แล้ว")
+        }
+    }
+
+    fun extractAndCopySelectedCookies() {
+        viewModelScope.launch {
+            val currentAccounts = accounts.value
+            val selectedCount = currentAccounts.count { it.selectedForBatch }
+            if (selectedCount == 0) {
+                emitMessage("กรุณาติ๊กเลือกตัวโคลนอย่างน้อย 1 รายการก่อนดึงคุกกี้")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root (su) ไม่สามารถดึงไฟล์ Cookies จาก /data/data ได้")
+                    return@launch
+                }
+
+                val format = settings.value.copyFormat
+                val result = RootHelper.extractSelectedCookies(appContext, currentAccounts, format)
+
+                if (result.extractedCount > 0) {
+                    // Save extracted cookies inside each account card locally
+                    repository.updateSavedCookiesBatch(result.extractedByPackage)
+
+                    val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = ClipData.newPlainText("roblox_cookies", result.clipboardText)
+                    clipboard.setPrimaryClip(clip)
+                    val extra = if (result.failedPackages.isNotEmpty()) {
+                        " (ไม่สำเร็จ ${result.failedPackages.size} จอ)"
+                    } else ""
+                    emitMessage("ดึง บันทึก และคัดลอกคุกกี้สำเร็จ ${result.extractedCount}/$selectedCount ไอดีแล้ว$extra")
+                    WatchdogRuntimeHub.addLog(
+                        "COOKIES",
+                        "ดึงและบันทึกคุกกี้สำเร็จ ${result.extractedCount} ไอดี และลบไฟล์ชั่วคราวแล้ว"
+                    )
+                } else {
+                    emitMessage("ไม่พบค่า .ROBLOSECURITY ในตัวโคลนที่เลือก")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun extractSingleCookieToAccount(packageName: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root (su)")
+                    return@launch
+                }
+                val cookie = RootHelper.extractRobloSecurityCookie(appContext, packageName)
+                if (!cookie.isNullOrBlank()) {
+                    repository.updateSavedCookie(packageName, cookie)
+                    emitMessage("ดึงและบันทึกคุกกี้ของ $packageName ไว้ในช่องบัญชีแล้ว")
+                } else {
+                    emitMessage("ไม่พบค่า .ROBLOSECURITY ใน $packageName")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun injectCookieAndSave(
+        packageName: String,
+        rawCookie: String,
+        launchAfter: Boolean = false
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val report = com.example.system.CookieParser.parseBulkText(rawCookie)
+                val parsedEntry = report.entries.firstOrNull()
+                val cleaned = parsedEntry?.cookie
+                    ?: rawCookie.trim().removePrefix(".ROBLOSECURITY=").trim()
+                val result = RootHelper.injectRobloSecurityCookie(appContext, packageName, cleaned)
+                if (result.success) {
+                    CookieValidator.invalidate(packageName)
+                    repository.updateSavedCookie(packageName, cleaned)
+                    if (!parsedEntry?.username.isNullOrBlank()) {
+                        repository.updateKnownUsername(packageName, parsedEntry!!.username, "")
+                    }
+                    if (launchAfter) {
+                        WatchdogForegroundService.rejoinSingle(appContext, packageName)
+                    }
+                }
+                emitMessage(result.message)
+                WatchdogRuntimeHub.addLog(
+                    packageName,
+                    result.message,
+                    isError = !result.success
+                )
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Batch logs in all ticked clones in order using parsed cookie entries,
+     * saving both .ROBLOSECURITY and detected username (never password!) locally per clone.
+     */
+    fun batchInjectCookiesAndSave(
+        targetPackages: List<String>,
+        entries: List<com.example.system.ParsedCookieEntry>,
+        launchAfter: Boolean
+    ) {
+        if (targetPackages.isEmpty() || entries.isEmpty()) {
+            emitMessage("กรุณาติ๊กเลือกตัวโคลนและวางคุกกี้อย่างน้อย 1 รายการ")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val rooted = RootHelper.isRooted()
+                WatchdogRuntimeHub.setRooted(rooted)
+                if (!rooted) {
+                    emitMessage("ไม่พบสิทธิ์ Root (su) ไม่สามารถ Inject คุกกี้ได้")
+                    return@launch
+                }
+
+                val pairCount = minOf(targetPackages.size, entries.size)
+                var successCount = 0
+                val delayMs = repository.settingsFlow.first().launchDelaySec * 1000L
+
+                for (i in 0 until pairCount) {
+                    val pkg = targetPackages[i]
+                    val entry = entries[i]
+                    val result = RootHelper.injectRobloSecurityCookie(appContext, pkg, entry.cookie)
+                    if (result.success) {
+                        successCount++
+                        CookieValidator.invalidate(pkg)
+                        repository.updateSavedCookie(pkg, entry.cookie)
+                        if (entry.username.isNotBlank()) {
+                            repository.updateKnownUsername(pkg, entry.username, "")
+                        }
+                        if (launchAfter) {
+                            WatchdogForegroundService.rejoinSingle(appContext, pkg)
+                            if (i < pairCount - 1) delay(delayMs)
+                        }
+                    }
+                    WatchdogRuntimeHub.addLog(pkg, result.message, isError = !result.success)
+                }
+
+                val summary = if (launchAfter) {
+                    "ล็อกอิน บันทึกคุกกี้ และเปิดเกมสำเร็จ $successCount/$pairCount จอ"
+                } else {
+                    "ล็อกอินและบันทึกคุกกี้สำเร็จ $successCount/$pairCount จอ"
+                }
+                emitMessage(summary)
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun copyCleanCookies(entries: List<com.example.system.ParsedCookieEntry>, includeUsername: Boolean) {
+        if (entries.isEmpty()) {
+            emitMessage("ยังไม่พบคุกกี้ที่คัดแยกได้")
+            return
+        }
+        val text = com.example.system.CookieParser.formatCleanCookies(entries, includeUsername)
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("clean_roblox_cookies", text))
+        emitMessage("คัดลอกคุกกี้ที่คัดแยกแล้วจำนวน ${entries.size} อันลง Clipboard")
+    }
+
+    fun clearSavedCookie(packageName: String) {
+        viewModelScope.launch {
+            repository.updateSavedCookie(packageName, "")
+            emitMessage("ล้างคุกกี้ที่บันทึกไว้ของ $packageName แล้ว")
+        }
+    }
+
+    fun copySingleCookie(cookie: String) {
+        if (cookie.isBlank()) return
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("roblox_cookie", cookie))
+        emitMessage("คัดลอกคุกกี้ลง Clipboard แล้ว")
+    }
+
+    fun copyLuaScriptToClipboard() {
+        val s = settings.value
+        val script = AutoexecInstaller.buildHeartbeatLuaScript(s.autoLowGraphics, s.autoMuteAudio)
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("rejoin_heartbeat_txt", script))
+        emitMessage("คัดลอกโค้ด ${AutoexecInstaller.SCRIPT_FILE_NAME} ลง Clipboard แล้ว")
+    }
+
+    // --- Master / Worker Sync & 4-Category Cookie Vault ---
+
+    fun updateDeviceMode(mode: DeviceMode) {
+        viewModelScope.launch {
+            repository.ensureDeviceId()
+            repository.updateSettings { it.copy(deviceMode = mode) }
+            val s = repository.settingsFlow.first()
+            if (mode == DeviceMode.MASTER) {
+                // Stop local Root watchdog, HTTP 8080 server, and floating overlay completely on Master Phone
+                if (isWatchdogRunning.value || isServerRunning.value || isOverlayShowing.value) {
+                    WatchdogForegroundService.stopWatchdog(appContext)
+                }
+                emitMessage("สลับเป็นโหมดเครื่องหลัก (Master) แล้ว")
+                if (s.isSyncConfigured) {
+                    syncVaultAndWorkersInternal(s, showFeedback = false)
+                }
+            } else {
+                emitMessage("สลับเป็นโหมดเครื่องฟาร์ม (Cloud Worker) แล้ว")
+                refreshRootStatus()
+                scanRobloxClones(autoTriggered = true)
+            }
+        }
+    }
+
+    fun setFollowMaster(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(followMaster = enabled) }
+            emitMessage(
+                if (enabled) "เปิดดึงการตั้งค่าและไอดีจากเครื่องหลัก (Master) อัตโนมัติแล้ว"
+                else "ปิดการล็อกตามเครื่องหลัก — สามารถปรับตั้งค่าเองในเครื่องนี้ได้"
+            )
+        }
+    }
+
+    fun setAutoSendOnRequest(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateSettings { it.copy(autoSendOnRequest = enabled) }
+            emitMessage(
+                if (enabled) "เปิดส่งคุกกี้อัตโนมัติเมื่อเครื่องรองขอมาแล้ว"
+                else "ปิดส่งอัตโนมัติ — กดส่งเองเมื่อพร้อม"
+            )
+        }
+    }
+
+    fun saveSyncConfig(passcode: String, firebaseDbUrl: String, deviceName: String) {
+        viewModelScope.launch {
+            val id = repository.ensureDeviceId()
+            val resolvedUrl = firebaseDbUrl.trim().trimEnd('/').ifBlank {
+                WatchdogSettings.DEFAULT_FIREBASE_DB_URL
+            }
+            repository.updateSettings {
+                it.copy(
+                    syncPasscode = passcode.trim(),
+                    firebaseDbUrl = resolvedUrl,
+                    deviceName = deviceName.trim().ifEmpty { "Cloud-01" },
+                    deviceId = id
+                )
+            }
+            emitMessage("บันทึกการตั้งค่าห้องซิงก์ถาวรแล้ว")
+        }
+    }
+
+    fun testFirebaseConnection(firebaseDbUrl: String, passcode: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val resolvedUrl = firebaseDbUrl.trim().trimEnd('/').ifBlank {
+                    WatchdogSettings.DEFAULT_FIREBASE_DB_URL
+                }
+                val res = FirebaseVaultClient.testConnection(resolvedUrl, passcode)
+                res.onSuccess { msg ->
+                    emitMessage(msg)
+                    WatchdogRuntimeHub.setSyncStatusText("เชื่อมต่อ Firebase พร้อมใช้งาน")
+                }.onFailure { err ->
+                    emitMessage("เชื่อมต่อไม่สำเร็จ: ${err.message}")
+                    WatchdogRuntimeHub.setSyncStatusText("เชื่อมต่อไม่สำเร็จ")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun syncMasterNow() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อน")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                syncVaultAndWorkersInternal(s, showFeedback = true)
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    private suspend fun syncVaultAndWorkersInternal(s: WatchdogSettings, showFeedback: Boolean) {
+        val workersRes = FirebaseVaultClient.fetchWorkers(s.firebaseDbUrl, s.syncPasscode)
+        val accountsRes = FirebaseVaultClient.fetchAllAccounts(s.firebaseDbUrl, s.syncPasscode)
+        val keyRequestsRes = FirebaseVaultClient.fetchKeyRequests(s.firebaseDbUrl, s.syncPasscode)
+        workersRes.onSuccess { WatchdogRuntimeHub.setWorkerSnapshots(it) }
+        accountsRes.onSuccess { remoteList ->
+            repository.replaceVaultEntries(remoteList)
+            WatchdogRuntimeHub.setVaultEntries(remoteList)
+        }
+        keyRequestsRes.onSuccess { WatchdogRuntimeHub.setKeyRequests(it) }
+        if (workersRes.isSuccess && accountsRes.isSuccess) {
+            val workers = workersRes.getOrNull().orEmpty()
+            WatchdogRuntimeHub.setSyncStatusText("ซิงก์ล่าสุดแล้ว • ${workers.size} เครื่องคลาวด์")
+            if (showFeedback) emitMessage("ซิงก์ข้อมูลจากห้องส่วนตัวสำเร็จ (${workers.size} เครื่องคลาวด์)")
+            if (s.deviceMode == DeviceMode.MASTER && s.autoSendOnRequest && workers.isNotEmpty()) {
+                autoFulfillRequestedWorkers(s, workers)
+            }
+        } else if (showFeedback) {
+            val err = workersRes.exceptionOrNull()?.message ?: accountsRes.exceptionOrNull()?.message ?: "unknown"
+            emitMessage("ซิงก์ไม่สำเร็จ: $err")
+        }
+    }
+
+    private suspend fun autoFulfillRequestedWorkers(
+        s: WatchdogSettings,
+        workers: List<WorkerStatusSnapshot>
+    ) {
+        val now = System.currentTimeMillis()
+        val eligible = workers.filter { w ->
+            val isOnline = (now - w.updatedAtMs) < 45_000L
+            val lastSent = lastAutoFulfillByDevice[w.deviceId] ?: 0L
+            isOnline && w.requestedSlots > 0 && (now - lastSent) >= autoFulfillCooldownMs
+        }
+        if (eligible.isEmpty()) return
+
+        val currentEntries = repository.vaultEntriesFlow.first()
+        val readyPool = currentEntries.filter { it.category == VaultCategory.READY }.toMutableList()
+        if (readyPool.isEmpty()) return
+
+        val defaultPlace = s.defaultPlaceId.ifBlank {
+            accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+        }
+        val assignedUpdates = mutableMapOf<String, Pair<String, String>>() // entryId -> (deviceName, placeId)
+
+        for (worker in eligible) {
+            if (readyPool.isEmpty()) break
+            val takeCount = minOf(worker.requestedSlots, readyPool.size)
+            val batch = readyPool.take(takeCount).toList()
+            batch.forEach { readyPool.remove(it) }
+
+            var sent = 0
+            for (entry in batch) {
+                val effectivePlace = entry.placeId.ifBlank { defaultPlace }
+                val payload = entry.copy(
+                    placeId = effectivePlace,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                if (FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, worker.deviceId, payload).isSuccess) {
+                    assignedUpdates[entry.id] = worker.deviceName to effectivePlace
+                    sent++
+                }
+            }
+            if (sent > 0) {
+                lastAutoFulfillByDevice[worker.deviceId] = now
+                WatchdogRuntimeHub.addLog("AUTO-SEND", "ส่งคุกกี้อัตโนมัติ $sent/${worker.requestedSlots} ใบ -> ${worker.deviceName}")
+                emitMessage("ส่งคุกกี้อัตโนมัติ $sent ใบ -> ${worker.deviceName} แล้ว")
+            }
+        }
+
+        if (assignedUpdates.isNotEmpty()) {
+            val stamp = System.currentTimeMillis()
+            val updatedEntries = currentEntries.map { item ->
+                val assign = assignedUpdates[item.id]
+                if (assign != null) {
+                    item.copy(
+                        category = VaultCategory.FARMING,
+                        assignedDevice = assign.first,
+                        placeId = assign.second.ifBlank { item.placeId },
+                        updatedAtMs = stamp
+                    )
+                } else item
+            }
+            repository.replaceVaultEntries(updatedEntries)
+            WatchdogRuntimeHub.setVaultEntries(updatedEntries)
+            updatedEntries.filter { it.id in assignedUpdates.keys }.forEach { moved ->
+                FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, moved)
+            }
+        }
+    }
+
+    fun addVaultBulk(rawText: String, targetCategory: VaultCategory) {
+        val parsed = CookieParser.parseVaultEntries(rawText, targetCategory)
+        if (parsed.isEmpty()) {
+            emitMessage("ไม่พบคุกกี้ที่ถูกต้องในข้อความที่วาง (รองรับ id:pass:cookie หรือ cookie ล้วน)")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val existingCookies = repository.vaultEntriesFlow.first().map { it.cookie }.toSet()
+                val newEntries = parsed.filterNot { it.cookie in existingCookies }
+                if (newEntries.isEmpty()) {
+                    emitMessage("รายการคุกกี้ทั้งหมดมีอยู่ในคลังแล้ว")
+                    return@launch
+                }
+                repository.updateVaultEntries { current -> newEntries + current }
+                val updated = repository.vaultEntriesFlow.first()
+                WatchdogRuntimeHub.setVaultEntries(updated)
+
+                val s = repository.settingsFlow.first()
+                if (s.isSyncConfigured) {
+                    FirebaseVaultClient.upsertAccountsBatch(s.firebaseDbUrl, s.syncPasscode, newEntries)
+                }
+                emitMessage("เพิ่ม ${newEntries.size} ไอดีเข้าหมวด '${targetCategory.label}' เรียบร้อยแล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun moveVaultCategory(entry: VaultAccountEntry, targetCategory: VaultCategory) {
+        viewModelScope.launch {
+            val updatedEntry = entry.copy(
+                category = targetCategory,
+                assignedDevice = if (targetCategory == VaultCategory.READY || targetCategory == VaultCategory.INVALID) "" else entry.assignedDevice,
+                assignedPackage = if (targetCategory == VaultCategory.READY || targetCategory == VaultCategory.INVALID) "" else entry.assignedPackage,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            repository.updateVaultEntries { list ->
+                list.map { if (it.id == entry.id) updatedEntry else it }
+            }
+            val s = repository.settingsFlow.first()
+            if (s.isSyncConfigured) {
+                FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, updatedEntry)
+            }
+            emitMessage("ย้าย ${entry.displayName()} ไปหมวด '${targetCategory.label}' แล้ว")
+        }
+    }
+
+    fun deleteVaultEntry(entry: VaultAccountEntry) {
+        viewModelScope.launch {
+            repository.updateVaultEntries { list -> list.filterNot { it.id == entry.id } }
+            val s = repository.settingsFlow.first()
+            if (s.isSyncConfigured) {
+                FirebaseVaultClient.deleteAccount(s.firebaseDbUrl, s.syncPasscode, entry.id)
+            }
+            emitMessage("ลบ ${entry.displayName()} ออกจากคลังแล้ว")
+        }
+    }
+
+    fun copyVaultCategoryAll(category: VaultCategory) {
+        val list = vaultEntries.value.filter { it.category == category }
+        if (list.isEmpty()) {
+            emitMessage("ไม่มีรายการให้คัดลอกในหมวด '${category.label}'")
+            return
+        }
+        val text = list.joinToString("\n") { it.toRawLine() }
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("vault_${category.key}", text))
+        emitMessage("คัดลอกทั้งหมด ${list.size} ไอดีจากหมวด '${category.label}' แล้ว")
+    }
+
+    fun copyVaultIdPass(entry: VaultAccountEntry) {
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("vault_idpass", entry.toIdPassLine()))
+        emitMessage("คัดลอก id:pass ของ ${entry.displayName()} แล้ว")
+    }
+
+    fun deployEntryToFreeSlot(entry: VaultAccountEntry, preferredDeviceId: String? = null) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวในหน้าตั้งค่าก่อนส่งเข้าคลาวด์")
+                return@launch
+            }
+            val workers = workerSnapshots.value
+            val chosenWorker = when {
+                !preferredDeviceId.isNullOrBlank() -> workers.firstOrNull { it.deviceId == preferredDeviceId }
+                else -> workers.filter { it.freeSlots > 0 }.maxByOrNull { it.freeSlots }
+                    ?: workers.maxByOrNull { it.updatedAtMs }
+            }
+            val targetId = chosenWorker?.deviceId ?: "ANY"
+            val targetLabel = chosenWorker?.deviceName ?: "คลาวด์ที่มีจอว่าง"
+            val defaultPlace = s.defaultPlaceId.ifBlank {
+                accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            }
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_DEPLOY_ENTRY,
+                targetDeviceId = targetId,
+                entryId = entry.id,
+                placeId = entry.placeId.ifBlank { defaultPlace },
+                vipLink = s.defaultVipLink,
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                if (targetId != "ANY") {
+                    FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, targetId, entry)
+                } else {
+                    FirebaseVaultClient.upsertAccount(s.firebaseDbUrl, s.syncPasscode, entry)
+                }
+                val res = FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                res.onSuccess {
+                    emitMessage("ส่งคำสั่ง Deploy ${entry.displayName()} -> $targetLabel แล้ว")
+                }.onFailure { err ->
+                    emitMessage("ส่งคำสั่ง Deploy ไม่สำเร็จ: ${err.message}")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteLogoutSlot(targetDeviceId: String, targetPackage: String, entryId: String) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("ยังไม่ได้ตั้งค่าการซิงก์ Firebase")
+                return@launch
+            }
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_REMOTE_LOGOUT,
+                targetDeviceId = targetDeviceId.ifBlank { "ANY" },
+                targetPackage = targetPackage,
+                entryId = entryId,
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                    .onSuccess {
+                        emitMessage("ส่งคำสั่งล็อกเอาต์ไปยังเครื่องคลาวด์แล้ว (คืนจอว่าง + ย้ายกลับพร้อมใช้)")
+                    }
+                    .onFailure { err ->
+                        emitMessage("ส่งคำสั่งล็อกเอาต์ไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteLogoutVaultEntry(entry: VaultAccountEntry) {
+        val matchedWorker = workerSnapshots.value.firstOrNull { w ->
+            w.deviceName.equals(entry.assignedDevice, ignoreCase = true) ||
+                w.deviceId == entry.assignedDevice ||
+                w.slotStatuses.any { it.entryId == entry.id }
+        }
+        remoteLogoutSlot(
+            targetDeviceId = matchedWorker?.deviceId ?: entry.assignedDevice.ifBlank { "ANY" },
+            targetPackage = entry.assignedPackage,
+            entryId = entry.id
+        )
+    }
+
+    fun clearVaultCategory(category: VaultCategory) {
+        viewModelScope.launch {
+            val toDelete = vaultEntries.value.filter { it.category == category }
+            if (toDelete.isEmpty()) return@launch
+            _isBusy.value = true
+            try {
+                repository.updateVaultEntries { list -> list.filterNot { it.category == category } }
+                val s = repository.settingsFlow.first()
+                if (s.isSyncConfigured) {
+                    toDelete.forEach { entry ->
+                        FirebaseVaultClient.deleteAccount(s.firebaseDbUrl, s.syncPasscode, entry.id)
+                    }
+                }
+                emitMessage("ล้างรายการทั้งหมด ${toDelete.size} ไอดีในหมวด '${category.label}' แล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun deployAllFreeSlots() {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวในหน้าตั้งค่ารีโมตก่อน")
+                return@launch
+            }
+            val ready = vaultEntries.value.filter { it.category == VaultCategory.READY }
+            if (ready.isEmpty()) {
+                emitMessage("ไม่มีคุกกี้ในหมวด 'พร้อมใช้งาน' สำหรับส่งเข้าจอว่าง")
+                return@launch
+            }
+            val freeWorkers = workerSnapshots.value.filter { it.freeSlots > 0 }
+            if (freeWorkers.isEmpty()) {
+                emitMessage("ยังไม่พบจอว่างบนคลาวด์ กรุณารอเครื่องฟาร์มซิงก์สถานะเข้ามา")
+                return@launch
+            }
+
+            // Build ordered queue of target deviceIds matching every available free slot
+            val slotQueue = buildList {
+                freeWorkers.forEach { worker ->
+                    repeat(worker.freeSlots) { add(worker.deviceId) }
+                }
+            }
+            val count = minOf(ready.size, slotQueue.size)
+            val defaultPlace = s.defaultPlaceId.ifBlank {
+                accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            }
+
+            _isBusy.value = true
+            try {
+                var sent = 0
+                for (i in 0 until count) {
+                    val entry = ready[i]
+                    val targetDeviceId = slotQueue[i]
+                    val cmd = RemoteCommand(
+                        id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        action = RemoteCommand.ACTION_DEPLOY_ENTRY,
+                        targetDeviceId = targetDeviceId,
+                        entryId = entry.id,
+                        placeId = entry.placeId.ifBlank { defaultPlace },
+                        vipLink = s.defaultVipLink,
+                        createdAtMs = System.currentTimeMillis() + i
+                    )
+                    FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, targetDeviceId, entry)
+                    if (FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd).isSuccess) {
+                        sent++
+                    }
+                }
+                emitMessage("ส่งคุกกี้ผ่านคิวชั่วคราวเข้าทุกจอว่างสำเร็จ $sent/$count จอแล้ว")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    /**
+     * Fulfills a Worker's on-demand cookie request (e.g., Worker requested 5 cookies -> sends ONLY 5)
+     * through the transient delivery queue so Firebase storage stays minimal.
+     */
+    fun fulfillWorkerRequest(worker: WorkerStatusSnapshot) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อนส่งคุกกี้")
+                return@launch
+            }
+            val need = worker.requestedSlots.coerceAtLeast(worker.freeSlots)
+            if (need <= 0) {
+                emitMessage("${worker.deviceName} ไม่มีจอว่างที่ต้องการคุกกี้เพิ่มเติม")
+                return@launch
+            }
+            val ready = vaultEntries.value.filter { it.category == VaultCategory.READY }
+            if (ready.isEmpty()) {
+                emitMessage("ไม่มีคุกกี้ในหมวด 'พร้อมใช้งาน'")
+                return@launch
+            }
+            val batch = ready.take(need)
+            val defaultPlace = s.defaultPlaceId.ifBlank {
+                accounts.value.firstOrNull { it.placeId.isNotBlank() }?.placeId.orEmpty()
+            }
+            _isBusy.value = true
+            try {
+                var sent = 0
+                batch.forEach { entry ->
+                    val payload = entry.copy(
+                        placeId = entry.placeId.ifBlank { defaultPlace },
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    if (FirebaseVaultClient.pushDeliveryEntry(s.firebaseDbUrl, s.syncPasscode, worker.deviceId, payload).isSuccess) {
+                        sent++
+                    }
+                }
+                emitMessage("ส่งคุกกี้ตามคำขอ ${worker.deviceName} จำนวน $sent/$need ใบแล้ว (ลบอัตโนมัติหลังเครื่องรองรับ)")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteStartAll(targetDeviceId: String = "ANY", targetLabel: String = "ทุกเครื่องคลาวด์") {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อนสั่งงาน")
+                return@launch
+            }
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_START_ALL,
+                targetDeviceId = targetDeviceId,
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                    .onSuccess { emitMessage("ส่งคำสั่ง Start ทุกจอ -> $targetLabel แล้ว") }
+                    .onFailure { err -> emitMessage("ส่งคำสั่ง Start ไม่สำเร็จ: ${err.message}") }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun remoteStopAll(targetDeviceId: String = "ANY", targetLabel: String = "ทุกเครื่องคลาวด์") {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อนสั่งงาน")
+                return@launch
+            }
+            val cmd = RemoteCommand(
+                id = "cmd_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                action = RemoteCommand.ACTION_STOP_ALL,
+                targetDeviceId = targetDeviceId,
+                createdAtMs = System.currentTimeMillis()
+            )
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.enqueueCommand(s.firebaseDbUrl, s.syncPasscode, cmd)
+                    .onSuccess { emitMessage("ส่งคำสั่งปิดทุกจอ (Stop) -> $targetLabel แล้ว") }
+                    .onFailure { err -> emitMessage("ส่งคำสั่งปิดไม่สำเร็จ: ${err.message}") }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun pushRemoteConfigToCloud(config: RemoteCloudConfig) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อนส่งการตั้งค่า")
+                return@launch
+            }
+            val cleanPlace = config.defaultPlaceId.filter { it.isDigit() }.take(32)
+            val cleanVip = config.defaultVipLink.trim().take(512)
+            val stamped = config.copy(
+                checkIntervalSec = config.checkIntervalSec.coerceIn(3, 120),
+                disconnectTimeoutSec = config.disconnectTimeoutSec.coerceIn(10, 300),
+                launchDelaySec = config.launchDelaySec.coerceIn(1, 60),
+                defaultPlaceId = cleanPlace,
+                defaultVipLink = cleanVip,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            // Persist locally on Master too so reopening Master shows the last pushed values
+            repository.updateSettings { current ->
+                current.copy(
+                    checkIntervalSec = stamped.checkIntervalSec,
+                    disconnectTimeoutSec = stamped.disconnectTimeoutSec,
+                    launchDelaySec = stamped.launchDelaySec,
+                    autoTileWindows = stamped.autoTileWindows,
+                    autoLowGraphics = stamped.autoLowGraphics,
+                    autoMuteAudio = stamped.autoMuteAudio,
+                    customUserScript = stamped.customUserScript,
+                    defaultPlaceId = stamped.defaultPlaceId.ifBlank { current.defaultPlaceId },
+                    defaultVipLink = stamped.defaultVipLink.ifBlank { current.defaultVipLink }
+                )
+            }
+            _isBusy.value = true
+            try {
+                FirebaseVaultClient.pushRemoteConfig(s.firebaseDbUrl, s.syncPasscode, stamped)
+                    .onSuccess {
+                        val mapPart = if (stamped.defaultPlaceId.isNotBlank()) {
+                            "เลขแมพ ${stamped.defaultPlaceId} "
+                        } else ""
+                        emitMessage("บันทึก${mapPart}ถาวร และส่งการตั้งค่าไปเครื่องรองทุกเครื่องแล้ว!")
+                        WatchdogRuntimeHub.setSyncStatusText("Push Config ล่าสุดแล้ว")
+                    }
+                    .onFailure { err ->
+                        emitMessage("ส่งการตั้งค่าไปคลาวด์ไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    // --- Delta Key Relay Actions (Worker <-> Master) ---
+
+    fun showNoticeMessage(message: String) {
+        if (message.isNotBlank()) emitMessage(message)
+    }
+
+    fun copyKeyLinkToClipboard(rawUrl: String) {
+        val url = DeltaKeyHelper.extractHttpUrl(rawUrl) ?: rawUrl.trim()
+        if (url.isBlank()) {
+            emitMessage("ยังไม่มีลิงก์รับคีย์ให้คัดลอก")
+            return
+        }
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("delta_key_link", url))
+        emitMessage("คัดลอกลิงก์รับคีย์แล้ว")
+    }
+
+    private fun readClipboardTextSafe(): String = runCatching {
+        val clipboard = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(appContext)
+            ?.toString()
+            .orEmpty()
+    }.getOrDefault("")
+
+    fun copyWorkerKeyLink(packageName: String) {
+        viewModelScope.launch {
+            val clipUrl = DeltaKeyHelper.extractHttpUrl(readClipboardTextSafe())
+            val cachedUrl = WatchdogRuntimeHub.getSentKeyLink(packageName).takeIf { it.isNotBlank() }
+            val resolvedUrl = when {
+                clipUrl != null && DeltaKeyHelper.isLikelyKeySystemUrl(clipUrl) -> clipUrl
+                else -> DeltaKeyHelper.sniffRecentKeyLinkFromLogcat()
+                    ?: cachedUrl
+                    ?: clipUrl
+            }
+            if (resolvedUrl.isNullOrBlank()) {
+                emitMessage("ยังไม่พบลิงก์รับคีย์ — กด Get Key / Copy Link ในหน้า Delta ก่อนแล้วลองอีกครั้ง")
+                return@launch
+            }
+            WatchdogRuntimeHub.recordSentKeyLink(packageName, resolvedUrl)
+            copyKeyLinkToClipboard(resolvedUrl)
+        }
+    }
+
+    fun sendKeyLinkFromClipboard(packageName: String) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวในหน้าตั้งค่าก่อนส่งลิงก์คีย์")
+                return@launch
+            }
+            val rawText = readClipboardTextSafe()
+            val extractedUrl = DeltaKeyHelper.extractHttpUrl(rawText)
+                ?: WatchdogRuntimeHub.getSentKeyLink(packageName).takeIf { it.isNotBlank() }
+                ?: DeltaKeyHelper.sniffRecentKeyLinkFromLogcat()
+            if (extractedUrl == null) {
+                emitMessage("ไม่พบลิงก์ http/https ใน Clipboard หรือ Logcat — กด Copy Link จากหน้า Delta ก่อนแล้วลองอีกครั้ง")
+                return@launch
+            }
+
+            _isBusy.value = true
+            try {
+                val deviceId = repository.ensureDeviceId()
+                val deviceName = s.deviceName.ifBlank { "Cloud-01" }
+                val acc = accounts.value.firstOrNull { it.packageName == packageName }
+                val rt = WatchdogRuntimeHub.runtimeStates.value[packageName]
+                val displayLabel = rt?.onlineUsername?.ifBlank { null }
+                    ?: acc?.robloxUsername?.ifBlank { null }
+                    ?: acc?.displayLabel
+                    ?: packageName
+                val keyPath = DeltaKeyHelper.findKeyFilePath(packageName).orEmpty()
+                val reqId = FirebaseVaultClient.buildKeyRequestId(deviceId, packageName)
+
+                val req = KeyRequest(
+                    id = reqId,
+                    deviceId = deviceId,
+                    deviceName = deviceName,
+                    packageName = packageName,
+                    displayLabel = displayLabel,
+                    keyLink = extractedUrl,
+                    keyFilePath = keyPath,
+                    keyStatus = KeyRequest.STATUS_LINK_READY,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+                FirebaseVaultClient.pushKeyRequest(s.firebaseDbUrl, s.syncPasscode, req)
+                    .onSuccess {
+                        WatchdogRuntimeHub.recordSentKeyLink(packageName, extractedUrl)
+                        WatchdogRuntimeHub.addLog(packageName, "ส่งลิงก์รับคีย์ไปยัง Master แล้ว")
+                        emitMessage("ส่งลิงก์รับคีย์ให้เครื่องหลัก (Master) แล้ว")
+                    }
+                    .onFailure { err ->
+                        emitMessage("ส่งลิงก์รับคีย์ไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun sendKeyReply(request: KeyRequest, rawKey: String) {
+        val cleanKey = DeltaKeyHelper.sanitizeKeyValue(rawKey)
+        if (cleanKey == null) {
+            emitMessage("กรุณาวางคีย์ Delta ให้ถูกต้อง (ตัวอักษร ASCII บรรทัดเดียว 4-256 ตัว)")
+            return
+        }
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อนส่งคีย์")
+                return@launch
+            }
+            _isBusy.value = true
+            try {
+                val reply = KeyReply(
+                    deviceId = request.deviceId,
+                    packageName = request.packageName,
+                    keyValue = cleanKey,
+                    targetPath = request.keyFilePath,
+                    createdAtMs = System.currentTimeMillis()
+                )
+                FirebaseVaultClient.pushKeyReply(s.firebaseDbUrl, s.syncPasscode, reply)
+                    .onSuccess {
+                        val updatedReq = request.copy(
+                            keyStatus = KeyRequest.STATUS_KEY_SENT,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                        FirebaseVaultClient.pushKeyRequest(s.firebaseDbUrl, s.syncPasscode, updatedReq)
+                        WatchdogRuntimeHub.setKeyRequests(
+                            WatchdogRuntimeHub.keyRequests.value.map {
+                                if (it.id == request.id) updatedReq else it
+                            }
+                        )
+                        emitMessage("ส่งคีย์กลับไปให้ ${request.deviceName} (${request.displayLabel.ifBlank { request.packageName }}) แล้ว")
+                    }
+                    .onFailure { err ->
+                        emitMessage("ส่งคีย์ไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun dismissKeyRequest(request: KeyRequest) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            WatchdogRuntimeHub.setKeyRequests(
+                WatchdogRuntimeHub.keyRequests.value.filterNot { it.id == request.id }
+            )
+            if (s.isSyncConfigured) {
+                FirebaseVaultClient.deleteKeyRequest(s.firebaseDbUrl, s.syncPasscode, request.id)
+            }
+        }
+    }
+
+    private fun emitMessage(message: String) {
+        _snackbarMessage.tryEmit(message)
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Ice Cream",
+  "description": "Chocolate ice cream themed local multi-clone Roblox monitor with draggable status overlay, window tiling, saved cookies, autoexec custom scripts, and auto low-graphics/mute.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

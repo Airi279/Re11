@@ -1,0 +1,60 @@
+<resources>
+    <string name="app_name">Ice Cream</string>
+
+    <!-- Bottom Navigation Tabs -->
+    <string name="tab_rejoin">รีจอย</string>
+    <string name="tab_settings">ตั้งค่า</string>
+    <string name="tab_accounts">จัดการบัญชี</string>
+
+    <!-- Notification Channel -->
+    <string name="notification_channel_name">ระบบเฝ้าดู Ice Cream</string>
+    <string name="notification_channel_desc">แสดงสถานะการทำงานของ Local Server, Overlay และ Watchdog เบื้องหลัง</string>
+    <string name="notification_title">Ice Cream กำลังเฝ้าดูตัวโคลน</string>
+
+    <!-- Monitor Screen -->
+    <string name="monitor_subtitle">ระบบติดตามสถานะตัวโคลน • ธีมไอศครีมช็อกโกแลต • Local 100%</string>
+    <string name="action_start_short">Start</string>
+    <string name="server_label">HTTP Server :8080</string>
+    <string name="server_online">เปิดทำงาน</string>
+    <string name="server_offline">ปิดอยู่</string>
+    <string name="root_label">สิทธิ์ Root</string>
+    <string name="root_granted">Rooted</string>
+    <string name="root_denied">Non-Root</string>
+    <string name="btn_start_watchdog">Start เฝ้าดู</string>
+    <string name="btn_stop_watchdog">Stop เฝ้าดู</string>
+    <string name="btn_launch_all">เปิดเกมทั้งหมด (Launch All)</string>
+    <string name="btn_tile_windows">จัดขนาด &amp; เรียงหน้าต่างทุกจอ</string>
+    <string name="btn_rejoin_now">Rejoin ทันที</string>
+    <string name="status_in_game">In game</string>
+    <string name="status_waiting">Launching / Waiting</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="monitor_empty_title">ยังไม่มีตัวโคลนที่เปิดใช้งาน</string>
+    <string name="monitor_empty_desc">ไปที่แท็บ \"จัดการบัญชี\" เพื่อสแกนแอปโคลน com.roblox และเปิดสวิตช์เฝ้าดู</string>
+
+    <!-- Settings Screen -->
+    <string name="settings_watchdog_title">เงื่อนไขและเวลาตรวจสอบ (Watchdog)</string>
+    <string name="settings_check_interval">รอบการเช็กสถานะ (Check Interval)</string>
+    <string name="settings_disconnect_timeout">เวลาถือว่าหลุด (Disconnect Timeout)</string>
+    <string name="settings_launch_delay">หน่วงเวลาเปิดแต่ละจอ (Launch Delay)</string>
+    <string name="settings_method_title">รูปแบบการตรวจสอบ (Check Method)</string>
+    <string name="method_heartbeat">สคริปต์ Lua (Heartbeat Port 8080)</string>
+    <string name="method_process">เช็กโปรเซสในเครื่องผ่าน Root (Process Check)</string>
+    <string name="method_hybrid">ใช้ทั้ง 2 ระบบร่วมกัน (Hybrid - แม่นยำสูงสุด)</string>
+    <string name="settings_autoexec_title">ติดตั้งสคริปต์ Autoexec อัตโนมัติ</string>
+    <string name="btn_grant_storage">อนุญาตสิทธิ์พื้นที่จัดเก็บ (All Files)</string>
+    <string name="btn_grant_overlay">อนุญาตแสดงหน้าต่างลอย (Overlay)</string>
+    <string name="btn_pick_folder_saf">เลือกโฟลเดอร์เพิ่มผ่าน SAF</string>
+    <string name="btn_install_autoexec">ติดตั้งสคริปต์ Autoexec อัตโนมัติ</string>
+    <string name="btn_preview_script">ดูตัวอย่างโค้ดสคริปต์</string>
+
+    <!-- Accounts Screen -->
+    <string name="btn_scan_clones">สแกนหาแอปโคลน + ใส่สคริปต์ออโต้</string>
+    <string name="btn_select_all">เลือกทั้งหมด</string>
+    <string name="btn_deselect_all">ยกเลิกทั้งหมด</string>
+    <string name="btn_extract_copy">ดึงคุกกี้ออกมาคัดลอก</string>
+    <string name="copy_format_cookie">cookie ล้วน</string>
+    <string name="copy_format_user_cookie">username:cookie</string>
+    <string name="btn_inject_cookie">ล็อกอินด้วย Cookie</string>
+    <string name="accounts_empty_title">ยังไม่มีรายการบัญชีตัวโคลน</string>
+    <string name="accounts_empty_desc">กด \"สแกนหาแอปโคลน\" เพื่อค้นหาแอปที่ขึ้นต้นด้วย com.roblox และติดตั้งสคริปต์ให้อัตโนมัติ</string>
+</resources>
