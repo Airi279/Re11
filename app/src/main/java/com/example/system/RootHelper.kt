@@ -103,10 +103,23 @@ object RootHelper {
     }
 
     /**
-     * Locks the device display rotation to landscape (90°) via Root so floating clones
-     * and grid coordinates always match landscape orientation on Cloud Phones.
+     * Disables Android Freeform Multi-Window global flags via Root so Android stops
+     * drawing the white Freeform caption bar (`[] ×`) over App Cloner floating windows.
      */
-    fun forceLandscapeOrientation(): Boolean {
+    fun disableFreeformWindowSupport(): Boolean {
+        val cmd = listOf(
+            "settings put global enable_freeform_support 0",
+            "settings put global force_resizable_activities 0",
+            "settings put global enable_non_resizable_multi_window 0"
+        ).joinToString("; ")
+        return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+    }
+
+    /**
+     * Locks display rotation to landscape once (user_rotation=1, auto-rotate off)
+     * so Cloud Phone stays steadily in landscape without re-triggering on every clone launch.
+     */
+    fun lockLandscapeOnce(): Boolean {
         val cmd = listOf(
             "settings put system accelerometer_rotation 0",
             "settings put system user_rotation 1",
@@ -136,7 +149,7 @@ object RootHelper {
      * Reads real screen dimensions using WindowManager first, then falls back to `wm size`
      * + `dumpsys input` SurfaceOrientation (swapping W/H on 90°/270° rotation), matching RoyXer.
      */
-    private fun readDisplaySize(context: Context, forceLandscape: Boolean = true): Pair<Int, Int> {
+    private fun readDisplaySize(context: Context, forceLandscape: Boolean = false): Pair<Int, Int> {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         var width = 0
         var height = 0
@@ -212,13 +225,13 @@ object RootHelper {
 
     /**
      * Computes grid Rect bounds using the exact RoyXer layout algorithm:
-     * 8px gap, status/nav (+ overlay reserve when permitted), minimizing
+     * 8px gap, status/nav insets, minimizing
      * `2.0 * emptySlotRatio + |ln((cellW / cellH) / 1.25)|`.
      */
     fun computeGridBounds(
         context: Context,
         count: Int,
-        forceLandscape: Boolean = true
+        forceLandscape: Boolean = false
     ): List<Rect> {
         if (count <= 0) return emptyList()
         val safeCount = count.coerceAtMost(100)
@@ -336,27 +349,34 @@ object RootHelper {
         if (!isValidPackageName(packageName)) {
             return Result.failure(IllegalArgumentException("ชื่อแพ็กเกจไม่ถูกต้อง"))
         }
-        val prefsDir = "/data/user/$userId/$packageName/shared_prefs"
-        val qDir = shQuote(prefsDir)
-        val scanCmd =
-            "for f in $qDir/*.xml; do " +
-                "[ -f \"\$f\" ] || continue; " +
-                "size=\$(stat -c '%s' \"\$f\" 2>/dev/null || echo 999999); " +
-                "[ \"\$size\" -le $MAX_LAYOUT_XML_BYTES ] || continue; " +
-                "grep -l 'app_cloner_current_window_' \"\$f\" 2>/dev/null; " +
-                "done"
-        val scanRes = runSuCommand(scanCmd, timeoutSec = 8L)
-        val prefix = "$prefsDir/"
-        val candidates = scanRes.output
-            .lineSequence()
-            .map { it.trim() }
-            .filter { path ->
-                path.startsWith(prefix) &&
-                    !path.contains("layout-backup") &&
-                    LAYOUT_XML_NAME_REGEX.matches(path.removePrefix(prefix))
-            }
-            .distinct()
-            .toList()
+        val prefsDirs = buildList {
+            add("/data/user/$userId/$packageName/shared_prefs")
+            if (userId == 0) add("/data/data/$packageName/shared_prefs")
+        }.distinct()
+
+        val candidates = linkedSetOf<String>()
+        for (prefsDir in prefsDirs) {
+            val qDir = shQuote(prefsDir)
+            val scanCmd =
+                "for f in $qDir/*.xml; do " +
+                    "[ -f \"\$f\" ] || continue; " +
+                    "size=\$(wc -c < \"\$f\" 2>/dev/null | tr -d ' ' || stat -c '%s' \"\$f\" 2>/dev/null || echo 0); " +
+                    "[ -n \"\$size\" ] && [ \"\$size\" -le $MAX_LAYOUT_XML_BYTES ] || continue; " +
+                    "if grep -q 'app_cloner_current_window_' \"\$f\" 2>/dev/null; then echo \"\$f\"; fi; " +
+                    "done"
+            val scanRes = runSuCommand(scanCmd, timeoutSec = 8L)
+            val prefix = "$prefsDir/"
+            scanRes.output
+                .lineSequence()
+                .map { it.trim() }
+                .filter { path ->
+                    path.startsWith(prefix) &&
+                        !path.contains("layout-backup") &&
+                        LAYOUT_XML_NAME_REGEX.matches(path.removePrefix(prefix))
+                }
+                .forEach { candidates.add(it) }
+            if (candidates.isNotEmpty()) break
+        }
 
         if (candidates.size > 100) {
             return Result.failure(IllegalStateException("พบไฟล์ตั้งค่ามากเกินไป"))
@@ -367,7 +387,7 @@ object RootHelper {
         }
         return when {
             validMatches.isEmpty() -> Result.failure(
-                IllegalStateException("ไม่พบไฟล์ Floating window ของ App Cloner")
+                IllegalStateException("ไม่พบไฟล์ Floating window ของ App Cloner (ต้องเปิด Floating app และเคยเข้าโคลน 1 ครั้ง)")
             )
             validMatches.size > 1 -> Result.failure(
                 IllegalStateException("พบไฟล์เลย์เอาต์หลายไฟล์ จึงไม่แก้ไขเพื่อความปลอดภัย")
@@ -604,10 +624,8 @@ object RootHelper {
         extractTaskIdsByPackage(listOf(packageName))[packageName]
 
     /**
-     * Arranges clone windows using RoyXer's App Cloner floating-window XML layout first,
-     * falling back to Android Freeform `am task resize` for non-App-Cloner clones.
-     * Pass `arrangeAppClonerXml = false` for post-launch settle passes so running App Cloner
-     * clones are never force-stopped.
+     * Arranges clone windows strictly using RoyXer's App Cloner floating-window XML layout
+     * (never forcing Android Freeform mode or changing device rotation).
      */
     suspend fun tileCloneWindows(
         context: Context,
@@ -625,8 +643,13 @@ object RootHelper {
             )
         }
 
-        forceLandscapeOrientation()
-        kotlinx.coroutines.delay(250L)
+        // Always turn off Android Freeform global flags so the white Freeform bar stops wrapping App Cloner windows
+        disableFreeformWindowSupport()
+        if (arrangeAppClonerXml) {
+            lockLandscapeOnce()
+            kotlinx.coroutines.delay(350L)
+        }
+
         val (screenW, screenH) = readDisplaySize(context, forceLandscape = true)
         val (safeTop, safeBottom) = readSafeVerticalInsets(context)
         val gridBounds = computeGridBoundsForDisplay(
@@ -636,10 +659,9 @@ object RootHelper {
             safeTop,
             safeBottom
         )
-        var xmlArranged = 0
-        var skippedXmlRunning = 0
-        val freeformFallback = mutableListOf<Pair<String, Rect>>()
 
+        var xmlArranged = 0
+        var lastError = ""
         packageNames.forEachIndexed { idx, pkg ->
             val bounds = gridBounds[idx]
             if (arrangeAppClonerXml) {
@@ -652,59 +674,28 @@ object RootHelper {
                 if (xmlRes.isSuccess) {
                     xmlArranged++
                 } else {
-                    freeformFallback.add(pkg to bounds)
+                    lastError = xmlRes.exceptionOrNull()?.message.orEmpty()
                 }
-            } else {
-                if (findAppClonerLayoutXml(pkg).isSuccess) {
-                    skippedXmlRunning++
-                } else {
-                    freeformFallback.add(pkg to bounds)
-                }
+            } else if (findAppClonerLayoutXml(pkg).isSuccess) {
+                xmlArranged++
             }
         }
 
-        var freeformTiled = 0
-        var foundTasks = 0
-        if (freeformFallback.isNotEmpty()) {
-            enableFreeformWindowSupport()
-            val taskIds = extractTaskIdsByPackage(freeformFallback.map { it.first })
-            for ((pkg, bounds) in freeformFallback) {
-                val taskId = taskIds[pkg]
-                if (taskId != null) {
-                    foundTasks++
-                    if (resizeTaskBounds(taskId, bounds)) {
-                        freeformTiled++
-                    }
-                }
-            }
-        }
-
-        val totalArranged = xmlArranged + freeformTiled
         when {
-            !arrangeAppClonerXml && freeformFallback.isEmpty() && skippedXmlRunning > 0 -> WindowTileResult(
-                true,
-                skippedXmlRunning,
-                "ทุกจอใช้เลย์เอาต์ App Cloner (RoyXer XML) ที่จัดพิกัดไว้แล้ว"
-            )
-            xmlArranged > 0 && freeformTiled == 0 -> WindowTileResult(
+            !arrangeAppClonerXml && xmlArranged > 0 -> WindowTileResult(
                 true,
                 xmlArranged,
-                "จัดเรียงหน้าต่างแบบ RoyXer (App Cloner XML บน ${screenW}×${screenH}) แล้ว $xmlArranged/${packageNames.size} จอ • จะใช้งานตามพิกัดเมื่อเปิดเกมใหม่"
+                "ทุกจอใช้เลย์เอาต์ App Cloner XML (${screenW}×${screenH}) อยู่แล้ว"
             )
-            totalArranged > 0 -> WindowTileResult(
+            xmlArranged > 0 -> WindowTileResult(
                 true,
-                totalArranged,
-                "จัดเรียงหน้าต่างบน ${screenW}×${screenH} แล้ว $totalArranged/${packageNames.size} จอ (XML $xmlArranged • Freeform $freeformTiled)"
-            )
-            foundTasks == 0 -> WindowTileResult(
-                false,
-                0,
-                "ไม่พบไฟล์ Floating ของ App Cloner และยังไม่พบหน้าต่างเกมที่เปิดอยู่"
+                xmlArranged,
+                "จัดเรียงหน้าต่าง App Cloner (${screenW}×${screenH}) แล้ว $xmlArranged/${packageNames.size} จอ • ปิดโหมด Freeform แล้ว (รีบูตเครื่อง 1 ครั้งถ้าแถบขาวยังค้าง)"
             )
             else -> WindowTileResult(
                 false,
                 0,
-                "พบ $foundTasks จอ แต่ ROM/Cloud Phone ไม่ยอมย่อหน้าต่าง (แนะนำเปิด Floating app ใน App Cloner)"
+                lastError.ifBlank { "ไม่พบไฟล์ Floating window ของ App Cloner (กรุณาเปิด Floating app ใน App Cloner และเคยเข้าโคลน 1 ครั้ง)" }
             )
         }
     }
