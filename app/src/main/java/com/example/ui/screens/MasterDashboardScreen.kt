@@ -208,7 +208,7 @@ fun MasterDashboardScreen(
                                 color = EmeraldPrimary
                             )
                             Text(
-                                text = "จอว่างทั้งหมด $totalFreeSlots จอ • ออนไลน์ ${workers.count { nowMs - it.updatedAtMs < 45_000L }}/${workers.size} เครื่อง",
+                                text = "จอว่างทั้งหมด $totalFreeSlots จอ • ออนไลน์ ${workers.count { nowMs - it.updatedAtMs < 5 * 60_000L }}/${workers.size} เครื่อง",
                                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                                 color = CyanSecondary,
                                 maxLines = 1,
@@ -637,7 +637,7 @@ private fun CloudWorkerCard(
     onStopWorker: () -> Unit,
     onRemoteLogoutSlot: (WorkerSlotState) -> Unit
 ) {
-    val isOnline = (nowMs - worker.updatedAtMs) < 45_000L
+    val isOnline = (nowMs - worker.updatedAtMs) < 5 * 60_000L
     val dotColor = if (isOnline) EmeraldPrimary else CrimsonError
 
     SundaeCard(borderColor = dotColor.copy(alpha = 0.35f)) {

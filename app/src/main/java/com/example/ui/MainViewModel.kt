@@ -110,8 +110,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (initialSettings.deviceMode == DeviceMode.WORKER) {
                 refreshRootStatus()
                 scanRobloxClones(autoTriggered = true)
+                if (initialSettings.followMaster && initialSettings.isSyncConfigured) {
+                    pullRemoteConfigFromCloud(showFeedback = false)
+                }
             } else if (initialSettings.isSyncConfigured) {
-                syncVaultAndWorkersInternal(initialSettings, showFeedback = false)
+                syncVaultAndWorkersInternal(initialSettings, showFeedback = false, includeVault = true)
             }
         }
         viewModelScope.launch {
@@ -120,14 +123,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(1000L)
             }
         }
-        // Lightweight 5s auto-poll when in Master Mode and Firebase sync is configured
+        // Lightweight 15s poll in Master Mode: check workers & keyRequests only;
+        // fetch full cookie vault ONLY when a worker actually requests cookies.
         viewModelScope.launch {
             while (isActive) {
                 val s = repository.settingsFlow.first()
                 if (s.deviceMode == DeviceMode.MASTER && s.isSyncConfigured) {
-                    syncVaultAndWorkersInternal(s, showFeedback = false)
+                    syncVaultAndWorkersInternal(s, showFeedback = false, includeVault = false)
                 }
-                delay(5_000L)
+                delay(15_000L)
             }
         }
     }
@@ -782,9 +786,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(followMaster = enabled) }
             emitMessage(
-                if (enabled) "เปิดดึงการตั้งค่าและไอดีจากเครื่องหลัก (Master) อัตโนมัติแล้ว"
+                if (enabled) "เปิดตามเครื่องหลัก (Master) แล้ว — กดปุ่มดึงตั้งค่าเพื่อซิงก์ล่าสุด"
                 else "ปิดการล็อกตามเครื่องหลัก — สามารถปรับตั้งค่าเองในเครื่องนี้ได้"
             )
+            if (enabled) {
+                pullRemoteConfigFromCloud(showFeedback = false)
+            }
+        }
+    }
+
+    fun pullRemoteConfigFromCloud(showFeedback: Boolean = true) {
+        viewModelScope.launch {
+            val s = repository.settingsFlow.first()
+            if (!s.isSyncConfigured) {
+                if (showFeedback) emitMessage("กรุณาใส่รหัสห้องซิงก์ส่วนตัวก่อนดึงตั้งค่า")
+                return@launch
+            }
+            if (showFeedback) _isBusy.value = true
+            try {
+                FirebaseVaultClient.fetchRemoteConfig(s.firebaseDbUrl, s.syncPasscode)
+                    .onSuccess { remoteCfg ->
+                        if (remoteCfg == null) {
+                            if (showFeedback) emitMessage("ยังไม่พบการตั้งค่าที่บันทึกจากเครื่องหลัก (Master)")
+                            return@onSuccess
+                        }
+                        val scriptChanged = remoteCfg.customUserScript != s.customUserScript
+                        val optChanged = remoteCfg.autoLowGraphics != s.autoLowGraphics ||
+                            remoteCfg.autoMuteAudio != s.autoMuteAudio
+                        val incomingPlaceId = remoteCfg.defaultPlaceId.filter { it.isDigit() }.take(32)
+                        val incomingVipLink = remoteCfg.defaultVipLink.trim().take(512)
+                        repository.updateSettings { current ->
+                            current.copy(
+                                checkIntervalSec = remoteCfg.checkIntervalSec.coerceIn(3, 120),
+                                disconnectTimeoutSec = remoteCfg.disconnectTimeoutSec.coerceIn(10, 300),
+                                launchDelaySec = remoteCfg.launchDelaySec.coerceIn(1, 60),
+                                autoTileWindows = remoteCfg.autoTileWindows,
+                                autoLowGraphics = remoteCfg.autoLowGraphics,
+                                autoMuteAudio = remoteCfg.autoMuteAudio,
+                                customUserScript = remoteCfg.customUserScript,
+                                defaultPlaceId = incomingPlaceId.ifBlank { current.defaultPlaceId },
+                                defaultVipLink = incomingVipLink.ifBlank { current.defaultVipLink },
+                                lastAppliedRemoteConfigMs = remoteCfg.updatedAtMs
+                            )
+                        }
+                        if (incomingPlaceId.isNotBlank() || incomingVipLink.isNotBlank()) {
+                            repository.updateAccounts { list ->
+                                list.map { acc ->
+                                    acc.copy(
+                                        placeId = incomingPlaceId.ifBlank { acc.placeId },
+                                        vipLink = incomingVipLink.ifBlank { acc.vipLink }
+                                    )
+                                }
+                            }
+                        }
+                        if (scriptChanged || optChanged) {
+                            AutoexecInstaller.installToAllTargets(
+                                context = appContext,
+                                customPaths = s.customAutoexecPaths,
+                                safTreeUris = s.safTreeUris,
+                                autoLowGraphics = remoteCfg.autoLowGraphics,
+                                autoMuteAudio = remoteCfg.autoMuteAudio,
+                                customUserScript = remoteCfg.customUserScript
+                            )
+                        }
+                        val mapNote = if (incomingPlaceId.isNotBlank()) " (เลขแมพ $incomingPlaceId)" else ""
+                        WatchdogRuntimeHub.addLog("CONFIG", "บันทึกการตั้งค่าตาม Master$mapNote เรียบร้อยแล้ว")
+                        if (showFeedback) emitMessage("ดึงและบันทึกการตั้งค่าตาม Master$mapNote แล้ว")
+                    }
+                    .onFailure { err ->
+                        if (showFeedback) emitMessage("ดึงการตั้งค่าจาก Master ไม่สำเร็จ: ${err.message}")
+                    }
+            } finally {
+                if (showFeedback) _isBusy.value = false
+            }
         }
     }
 
@@ -853,25 +927,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun syncVaultAndWorkersInternal(s: WatchdogSettings, showFeedback: Boolean) {
+    private suspend fun syncVaultAndWorkersInternal(
+        s: WatchdogSettings,
+        showFeedback: Boolean,
+        includeVault: Boolean = true
+    ) {
         val workersRes = FirebaseVaultClient.fetchWorkers(s.firebaseDbUrl, s.syncPasscode)
-        val accountsRes = FirebaseVaultClient.fetchAllAccounts(s.firebaseDbUrl, s.syncPasscode)
         val keyRequestsRes = FirebaseVaultClient.fetchKeyRequests(s.firebaseDbUrl, s.syncPasscode)
         workersRes.onSuccess { WatchdogRuntimeHub.setWorkerSnapshots(it) }
-        accountsRes.onSuccess { remoteList ->
-            repository.replaceVaultEntries(remoteList)
-            WatchdogRuntimeHub.setVaultEntries(remoteList)
-        }
         keyRequestsRes.onSuccess { WatchdogRuntimeHub.setKeyRequests(it) }
-        if (workersRes.isSuccess && accountsRes.isSuccess) {
-            val workers = workersRes.getOrNull().orEmpty()
+
+        val workers = workersRes.getOrNull().orEmpty()
+        val hasCookieRequest = workers.any { it.requestedSlots > 0 }
+        val shouldFetchVault = includeVault || (s.deviceMode == DeviceMode.MASTER && s.autoSendOnRequest && hasCookieRequest)
+
+        val accountsRes = if (shouldFetchVault) {
+            FirebaseVaultClient.fetchAllAccounts(s.firebaseDbUrl, s.syncPasscode).also { res ->
+                res.onSuccess { remoteList ->
+                    repository.replaceVaultEntries(remoteList)
+                    WatchdogRuntimeHub.setVaultEntries(remoteList)
+                }
+            }
+        } else null
+
+        if (workersRes.isSuccess && (accountsRes == null || accountsRes.isSuccess)) {
             WatchdogRuntimeHub.setSyncStatusText("ซิงก์ล่าสุดแล้ว • ${workers.size} เครื่องคลาวด์")
             if (showFeedback) emitMessage("ซิงก์ข้อมูลจากห้องส่วนตัวสำเร็จ (${workers.size} เครื่องคลาวด์)")
-            if (s.deviceMode == DeviceMode.MASTER && s.autoSendOnRequest && workers.isNotEmpty()) {
+            if (s.deviceMode == DeviceMode.MASTER && s.autoSendOnRequest && hasCookieRequest) {
                 autoFulfillRequestedWorkers(s, workers)
             }
         } else if (showFeedback) {
-            val err = workersRes.exceptionOrNull()?.message ?: accountsRes.exceptionOrNull()?.message ?: "unknown"
+            val err = workersRes.exceptionOrNull()?.message
+                ?: accountsRes?.exceptionOrNull()?.message
+                ?: "unknown"
             emitMessage("ซิงก์ไม่สำเร็จ: $err")
         }
     }
@@ -882,7 +970,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val now = System.currentTimeMillis()
         val eligible = workers.filter { w ->
-            val isOnline = (now - w.updatedAtMs) < 45_000L
+            val isOnline = (now - w.updatedAtMs) < 5 * 60_000L
             val lastSent = lastAutoFulfillByDevice[w.deviceId] ?: 0L
             isOnline && w.requestedSlots > 0 && (now - lastSent) >= autoFulfillCooldownMs
         }

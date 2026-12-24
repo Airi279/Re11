@@ -18,6 +18,7 @@ import com.example.R
 import com.example.data.AppPreferencesRepository
 import com.example.data.CheckMethod
 import com.example.data.CloneAccount
+import com.example.data.CloneRuntimeState
 import com.example.data.CloneStatus
 import com.example.data.DeviceMode
 import com.example.data.KeyRequest
@@ -43,6 +44,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class WatchdogForegroundService : Service() {
@@ -129,6 +132,12 @@ class WatchdogForegroundService : Service() {
     private var clipboardAppOpAttempted = false
     private var lastAutoCapturedUrl = ""
     private var lastListenerPushedUrl = ""
+    private var lastPushedWorkerSig = ""
+    private var lastWorkerPushMs = 0L
+    private var workerConfigPulledOnStart = false
+    private var awaitingCookieDelivery = false
+    private val workerPushMutex = Mutex()
+    private val workerKeepaliveMs = 4 * 60_000L
     private var clipboardManager: ClipboardManager? = null
     private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
         handleClipboardChangedForKeyLink()
@@ -176,6 +185,7 @@ class WatchdogForegroundService : Service() {
                     val settings = repository.settingsFlow.first()
                     if (prevStatus != CloneStatus.IN_GAME) {
                         clearPendingKeyRequestIfNeeded(targetPkg, settings)
+                        pushWorkerSnapshotIfNeeded(settings)
                     }
                     if (acc != null && acc.activeVaultEntryId.isNotBlank()) {
                         syncVaultEntryCategory(
@@ -401,8 +411,13 @@ class WatchdogForegroundService : Service() {
                 var onlineCount = 0
                 var keyCount = 0
                 var rejoinedAny = false
+                var initialStatePopulated = false
                 accounts.forEachIndexed { idx, account ->
+                    val prevStatus = WatchdogRuntimeHub.runtimeStates.value[account.packageName]?.status
                     val status = evaluateAccountStatus(account, settings, rooted)
+                    if (prevStatus == null) {
+                        initialStatePopulated = true
+                    }
                     when (status) {
                         CloneStatus.IN_GAME -> onlineCount++
                         CloneStatus.KEY_REQUIRED -> {
@@ -457,6 +472,10 @@ class WatchdogForegroundService : Service() {
                         }
                         CloneStatus.WAITING -> Unit
                     }
+                }
+
+                if (initialStatePopulated) {
+                    pushWorkerSnapshotIfNeeded(settings)
                 }
 
                 if (rejoinedAny && rooted && settings.autoTileWindows && accounts.isNotEmpty()) {
@@ -556,7 +575,11 @@ class WatchdogForegroundService : Service() {
             }
         }
 
+        val prevStatus = runtime?.status
         WatchdogRuntimeHub.updateRuntimeState(account.packageName, resolvedStatus, procRunning)
+        if (prevStatus != null && resolvedStatus != prevStatus) {
+            pushWorkerSnapshotIfNeeded(settings)
+        }
         return resolvedStatus
     }
 
@@ -702,6 +725,18 @@ class WatchdogForegroundService : Service() {
     private fun startWorkerSyncLoop() {
         if (workerSyncJob?.isActive == true) return
         workerSyncJob = serviceScope.launch {
+            val initialSettings = repository.settingsFlow.first()
+            if (initialSettings.deviceMode == DeviceMode.WORKER && initialSettings.isSyncConfigured) {
+                lastPushedWorkerSig = ""
+                lastWorkerPushMs = 0L
+                if (initialSettings.followMaster && !workerConfigPulledOnStart) {
+                    workerConfigPulledOnStart = true
+                    pullAndApplyRemoteConfigOnce(initialSettings)
+                }
+                // Report presence immediately on first connect so Master shows online right away
+                val latestSettings = repository.settingsFlow.first()
+                pushWorkerSnapshotIfNeeded(latestSettings, force = true)
+            }
             while (isActive) {
                 val settings = repository.settingsFlow.first()
                 if (settings.deviceMode == DeviceMode.WORKER && settings.isSyncConfigured) {
@@ -712,6 +747,59 @@ class WatchdogForegroundService : Service() {
         }
     }
 
+    private suspend fun pullAndApplyRemoteConfigOnce(settings: WatchdogSettings) {
+        FirebaseVaultClient.fetchRemoteConfig(settings.firebaseDbUrl, settings.syncPasscode)
+            .getOrNull()
+            ?.let { remoteCfg ->
+                if (remoteCfg.updatedAtMs > settings.lastAppliedRemoteConfigMs) {
+                    val scriptChanged = remoteCfg.customUserScript != settings.customUserScript
+                    val optChanged = remoteCfg.autoLowGraphics != settings.autoLowGraphics ||
+                        remoteCfg.autoMuteAudio != settings.autoMuteAudio
+                    val incomingPlaceId = remoteCfg.defaultPlaceId.filter { it.isDigit() }.take(32)
+                    val incomingVipLink = remoteCfg.defaultVipLink.trim().take(512)
+                    repository.updateSettings { current ->
+                        current.copy(
+                            checkIntervalSec = remoteCfg.checkIntervalSec.coerceIn(3, 120),
+                            disconnectTimeoutSec = remoteCfg.disconnectTimeoutSec.coerceIn(10, 300),
+                            launchDelaySec = remoteCfg.launchDelaySec.coerceIn(1, 60),
+                            autoTileWindows = remoteCfg.autoTileWindows,
+                            autoLowGraphics = remoteCfg.autoLowGraphics,
+                            autoMuteAudio = remoteCfg.autoMuteAudio,
+                            customUserScript = remoteCfg.customUserScript,
+                            defaultPlaceId = incomingPlaceId.ifBlank { current.defaultPlaceId },
+                            defaultVipLink = incomingVipLink.ifBlank { current.defaultVipLink },
+                            lastAppliedRemoteConfigMs = remoteCfg.updatedAtMs
+                        )
+                    }
+                    if (incomingPlaceId.isNotBlank() || incomingVipLink.isNotBlank()) {
+                        repository.updateAccounts { list ->
+                            list.map { acc ->
+                                acc.copy(
+                                    placeId = incomingPlaceId.ifBlank { acc.placeId },
+                                    vipLink = incomingVipLink.ifBlank { acc.vipLink }
+                                )
+                            }
+                        }
+                    }
+                    if (scriptChanged || optChanged) {
+                        AutoexecInstaller.installToAllTargets(
+                            context = applicationContext,
+                            customPaths = settings.customAutoexecPaths,
+                            safTreeUris = settings.safTreeUris,
+                            autoLowGraphics = remoteCfg.autoLowGraphics,
+                            autoMuteAudio = remoteCfg.autoMuteAudio,
+                            customUserScript = remoteCfg.customUserScript
+                        )
+                    }
+                    val mapNote = if (incomingPlaceId.isNotBlank()) " (เลขแมพ $incomingPlaceId)" else ""
+                    WatchdogRuntimeHub.addLog(
+                        "CONFIG",
+                        "รับการตั้งค่า/เลขแมพ$mapNote จากเครื่องหลัก (Master) ตอนเริ่มทำงานแล้ว"
+                    )
+                }
+            }
+    }
+
     private suspend fun runWorkerSyncTick(settings: WatchdogSettings) {
         val deviceId = repository.ensureDeviceId()
         val deviceName = settings.deviceName.ifBlank { "Cloud-01" }
@@ -719,61 +807,7 @@ class WatchdogForegroundService : Service() {
             WatchdogRuntimeHub.setRooted(it)
         }
 
-        // 0. Pull & apply Remote Cloud Config pushed by Master Phone (when followMaster is ON)
-        if (settings.followMaster) {
-            FirebaseVaultClient.fetchRemoteConfig(settings.firebaseDbUrl, settings.syncPasscode)
-                .getOrNull()
-                ?.let { remoteCfg ->
-                    if (remoteCfg.updatedAtMs > settings.lastAppliedRemoteConfigMs) {
-                        val scriptChanged = remoteCfg.customUserScript != settings.customUserScript
-                        val optChanged = remoteCfg.autoLowGraphics != settings.autoLowGraphics ||
-                            remoteCfg.autoMuteAudio != settings.autoMuteAudio
-                        val incomingPlaceId = remoteCfg.defaultPlaceId.filter { it.isDigit() }.take(32)
-                        val incomingVipLink = remoteCfg.defaultVipLink.trim().take(512)
-                        repository.updateSettings { current ->
-                            current.copy(
-                                checkIntervalSec = remoteCfg.checkIntervalSec.coerceIn(3, 120),
-                                disconnectTimeoutSec = remoteCfg.disconnectTimeoutSec.coerceIn(10, 300),
-                                launchDelaySec = remoteCfg.launchDelaySec.coerceIn(1, 60),
-                                autoTileWindows = remoteCfg.autoTileWindows,
-                                autoLowGraphics = remoteCfg.autoLowGraphics,
-                                autoMuteAudio = remoteCfg.autoMuteAudio,
-                                customUserScript = remoteCfg.customUserScript,
-                                defaultPlaceId = incomingPlaceId.ifBlank { current.defaultPlaceId },
-                                defaultVipLink = incomingVipLink.ifBlank { current.defaultVipLink },
-                                lastAppliedRemoteConfigMs = remoteCfg.updatedAtMs
-                            )
-                        }
-                        if (incomingPlaceId.isNotBlank() || incomingVipLink.isNotBlank()) {
-                            repository.updateAccounts { list ->
-                                list.map { acc ->
-                                    acc.copy(
-                                        placeId = incomingPlaceId.ifBlank { acc.placeId },
-                                        vipLink = incomingVipLink.ifBlank { acc.vipLink }
-                                    )
-                                }
-                            }
-                        }
-                        if (scriptChanged || optChanged) {
-                            AutoexecInstaller.installToAllTargets(
-                                context = applicationContext,
-                                customPaths = settings.customAutoexecPaths,
-                                safTreeUris = settings.safTreeUris,
-                                autoLowGraphics = remoteCfg.autoLowGraphics,
-                                autoMuteAudio = remoteCfg.autoMuteAudio,
-                                customUserScript = remoteCfg.customUserScript
-                            )
-                        }
-                        val mapNote = if (incomingPlaceId.isNotBlank()) " (เลขแมพ $incomingPlaceId)" else ""
-                        WatchdogRuntimeHub.addLog(
-                            "CONFIG",
-                            "รับการตั้งค่า/เลขแมพ$mapNote จากเครื่องหลัก (Master) แล้ว"
-                        )
-                    }
-                }
-        }
-
-        // 1. Fetch & execute pending remote commands from Master
+        // 1. Lightweight 10s check ONLY for remote commands (START_ALL / STOP_ALL / DEPLOY / LOGOUT)
         val commands = FirebaseVaultClient.fetchCommandsForDevice(
             baseUrl = settings.firebaseDbUrl,
             passcode = settings.syncPasscode,
@@ -784,9 +818,13 @@ class WatchdogForegroundService : Service() {
             return
         }
 
+        var sawDeployCommand = false
         for (cmd in commands) {
             when (cmd.action) {
-                RemoteCommand.ACTION_DEPLOY_ENTRY -> executeDeployCommand(cmd, settings, deviceName, rooted, deviceId)
+                RemoteCommand.ACTION_DEPLOY_ENTRY -> {
+                    sawDeployCommand = true
+                    executeDeployCommand(cmd, settings, deviceName, rooted, deviceId)
+                }
                 RemoteCommand.ACTION_REMOTE_LOGOUT -> executeRemoteLogoutCommand(cmd, settings)
                 RemoteCommand.ACTION_START_ALL -> {
                     WatchdogRuntimeHub.addLog("REMOTE", "ได้รับคำสั่ง Start ทุกจอจากเครื่องหลัก")
@@ -799,76 +837,137 @@ class WatchdogForegroundService : Service() {
             FirebaseVaultClient.deleteCommand(settings.firebaseDbUrl, settings.syncPasscode, cmd.id)
         }
 
-        // 1b. Consume any transient cookie deliveries pushed on demand for this Worker
-        val deliveries = FirebaseVaultClient.fetchDeliveriesForDevice(
-            baseUrl = settings.firebaseDbUrl,
-            passcode = settings.syncPasscode,
-            deviceId = deviceId
-        ).getOrDefault(emptyList())
-        if (deliveries.isNotEmpty() && rooted) {
-            for (entry in deliveries) {
-                applyDeliveredEntryToFreeSlot(entry, settings, deviceName)
-                FirebaseVaultClient.deleteDelivery(settings.firebaseDbUrl, settings.syncPasscode, deviceId, entry.id)
+        // 2. Compute whether any pending delivery/key reply needs to be polled
+        val enabledAccounts = repository.accountsFlow.first().filter { it.enabled }
+        val runtimeMap = WatchdogRuntimeHub.runtimeStates.value
+        val requestedSlots = computeRequestedSlots(settings, enabledAccounts, runtimeMap, rooted)
+
+        if (requestedSlots > 0 || sawDeployCommand) {
+            awaitingCookieDelivery = true
+        }
+
+        // 3. Only check transient cookie deliveries when Worker actually requested cookies
+        if (rooted && awaitingCookieDelivery) {
+            val deliveries = FirebaseVaultClient.fetchDeliveriesForDevice(
+                baseUrl = settings.firebaseDbUrl,
+                passcode = settings.syncPasscode,
+                deviceId = deviceId
+            ).getOrDefault(emptyList())
+            if (deliveries.isNotEmpty()) {
+                for (entry in deliveries) {
+                    applyDeliveredEntryToFreeSlot(entry, settings, deviceName)
+                    FirebaseVaultClient.deleteDelivery(settings.firebaseDbUrl, settings.syncPasscode, deviceId, entry.id)
+                }
+            }
+            if (requestedSlots == 0 && !sawDeployCommand) {
+                awaitingCookieDelivery = false
             }
         }
 
-        // 1c. Consume any transient Delta key replies sent from Master Phone
-        if (rooted) {
+        // 4. Only check transient Delta key replies when at least one clone awaits a key
+        val hasPendingKey = lastKeyRequestPushMs.isNotEmpty() || enabledAccounts.any { acc ->
+            runtimeMap[acc.packageName]?.status == CloneStatus.KEY_REQUIRED ||
+                WatchdogRuntimeHub.getSentKeyLink(acc.packageName).isNotBlank()
+        }
+        if (rooted && hasPendingKey) {
             consumePendingKeyReplies(settings, deviceId)
         }
 
-        // 2. Push Worker slot status snapshot every 10 seconds
-        val enabledAccounts = repository.accountsFlow.first().filter { it.enabled }
-        val runtimeMap = WatchdogRuntimeHub.runtimeStates.value
-        val slotStates = enabledAccounts.map { acc ->
-            val rt = runtimeMap[acc.packageName]
-            val status = rt?.status ?: CloneStatus.DISCONNECTED
-            WorkerSlotState(
-                packageName = acc.packageName,
-                status = status.name,
-                username = rt?.onlineUsername?.ifBlank { null } ?: acc.robloxUsername,
-                entryId = acc.activeVaultEntryId,
-                placeId = rt?.activePlaceId?.ifBlank { null } ?: acc.placeId,
-                lastSeenMs = maxOf(rt?.lastHeartbeatMs ?: 0L, rt?.lastLaunchMs ?: 0L)
-            )
+        // 5. Event-driven status push: write ONLY when state changes or 4m keepalive elapses
+        pushWorkerSnapshotIfNeeded(settings)
+    }
+
+    private suspend fun computeRequestedSlots(
+        settings: WatchdogSettings,
+        enabledAccounts: List<CloneAccount>,
+        runtimeMap: Map<String, CloneRuntimeState>,
+        rooted: Boolean
+    ): Int {
+        if (!settings.followMaster || !rooted) return 0
+        return enabledAccounts.count { acc ->
+            val st = runtimeMap[acc.packageName]?.status ?: CloneStatus.DISCONNECTED
+            val isFree = st != CloneStatus.IN_GAME && st != CloneStatus.WAITING && st != CloneStatus.KEY_REQUIRED
+            if (!isFree) return@count false
+            val check = CookieValidator.checkPackage(applicationContext, acc.packageName)
+            check.cookieMissing || check.validity == CookieValidity.INVALID_OR_LOCKED
         }
-        val activeSlots = slotStates.count {
-            it.status == CloneStatus.IN_GAME.name ||
-                it.status == CloneStatus.WAITING.name ||
-                it.status == CloneStatus.KEY_REQUIRED.name
-        }
-        val freeSlots = (enabledAccounts.size - activeSlots).coerceAtLeast(0)
-        // Count how many free slots actually need a fresh account cookie (missing or invalid/locked)
-        val requestedSlots = if (settings.followMaster && rooted) {
-            enabledAccounts.count { acc ->
-                val st = runtimeMap[acc.packageName]?.status ?: CloneStatus.DISCONNECTED
-                val isFree = st != CloneStatus.IN_GAME && st != CloneStatus.WAITING && st != CloneStatus.KEY_REQUIRED
-                if (!isFree) return@count false
-                val check = CookieValidator.checkPackage(applicationContext, acc.packageName)
-                check.cookieMissing || check.validity == CookieValidity.INVALID_OR_LOCKED
+    }
+
+    private suspend fun pushWorkerSnapshotIfNeeded(
+        settings: WatchdogSettings,
+        force: Boolean = false
+    ) {
+        if (settings.deviceMode != DeviceMode.WORKER || !settings.isSyncConfigured) return
+        workerPushMutex.withLock {
+            val deviceId = repository.ensureDeviceId()
+            val deviceName = settings.deviceName.ifBlank { "Cloud-01" }
+            val rooted = WatchdogRuntimeHub.isRooted.value ?: RootHelper.isRooted().also {
+                WatchdogRuntimeHub.setRooted(it)
             }
-        } else 0
+            val enabledAccounts = repository.accountsFlow.first().filter { it.enabled }
+            val runtimeMap = WatchdogRuntimeHub.runtimeStates.value
+            val slotStates = enabledAccounts.map { acc ->
+                val rt = runtimeMap[acc.packageName]
+                val status = rt?.status ?: CloneStatus.DISCONNECTED
+                WorkerSlotState(
+                    packageName = acc.packageName,
+                    status = status.name,
+                    username = rt?.onlineUsername?.ifBlank { null } ?: acc.robloxUsername,
+                    entryId = acc.activeVaultEntryId,
+                    placeId = rt?.activePlaceId?.ifBlank { null } ?: acc.placeId,
+                    lastSeenMs = maxOf(rt?.lastHeartbeatMs ?: 0L, rt?.lastLaunchMs ?: 0L)
+                )
+            }
+            val activeSlots = slotStates.count {
+                it.status == CloneStatus.IN_GAME.name ||
+                    it.status == CloneStatus.WAITING.name ||
+                    it.status == CloneStatus.KEY_REQUIRED.name
+            }
+            val freeSlots = (enabledAccounts.size - activeSlots).coerceAtLeast(0)
+            val requestedSlots = computeRequestedSlots(settings, enabledAccounts, runtimeMap, rooted)
+            if (requestedSlots > 0) {
+                awaitingCookieDelivery = true
+            }
 
-        val snapshot = WorkerStatusSnapshot(
-            deviceId = deviceId,
-            deviceName = deviceName,
-            totalSlots = enabledAccounts.size,
-            activeSlots = activeSlots,
-            freeSlots = freeSlots,
-            requestedSlots = requestedSlots,
-            updatedAtMs = System.currentTimeMillis(),
-            slotStatuses = slotStates
-        )
+            val now = System.currentTimeMillis()
+            val stateSig = buildString {
+                append(deviceName).append('|')
+                append(activeSlots).append('|')
+                append(freeSlots).append('|')
+                append(requestedSlots).append('|')
+                slotStates.forEach { st ->
+                    append(st.packageName).append(':').append(st.status).append(':').append(st.username).append(';')
+                }
+            }
+            val shouldPush = force ||
+                stateSig != lastPushedWorkerSig ||
+                (now - lastWorkerPushMs) >= workerKeepaliveMs
 
-        FirebaseVaultClient.pushWorkerStatus(
-            baseUrl = settings.firebaseDbUrl,
-            passcode = settings.syncPasscode,
-            snapshot = snapshot
-        ).onSuccess {
-            val reqPart = if (requestedSlots > 0) " • ขอ $requestedSlots" else ""
-            WatchdogRuntimeHub.setSyncStatusText("ซิงก์สำเร็จ ($deviceName • ว่าง $freeSlots/${enabledAccounts.size}$reqPart)")
-        }.onFailure { err ->
-            WatchdogRuntimeHub.setSyncStatusText("อัปเดตสถานะไม่สำเร็จ: ${err.message}")
+            if (!shouldPush) return@withLock
+
+            val snapshot = WorkerStatusSnapshot(
+                deviceId = deviceId,
+                deviceName = deviceName,
+                totalSlots = enabledAccounts.size,
+                activeSlots = activeSlots,
+                freeSlots = freeSlots,
+                requestedSlots = requestedSlots,
+                updatedAtMs = now,
+                slotStatuses = slotStates
+            )
+
+            FirebaseVaultClient.pushWorkerStatus(
+                baseUrl = settings.firebaseDbUrl,
+                passcode = settings.syncPasscode,
+                snapshot = snapshot
+            ).onSuccess {
+                lastPushedWorkerSig = stateSig
+                lastWorkerPushMs = now
+                val reqPart = if (requestedSlots > 0) " • ขอ $requestedSlots" else ""
+                WatchdogRuntimeHub.setSyncStatusText("ซิงก์สำเร็จ ($deviceName • ว่าง $freeSlots/${enabledAccounts.size}$reqPart)")
+            }.onFailure { err ->
+                WatchdogRuntimeHub.setSyncStatusText("อัปเดตสถานะไม่สำเร็จ: ${err.message}")
+            }
         }
     }
 
@@ -1234,6 +1333,7 @@ class WatchdogForegroundService : Service() {
             WatchdogRuntimeHub.clearRuntimeAfterLogout(acc.packageName)
         }
         WatchdogRuntimeHub.addLog("REMOTE", "ได้รับคำสั่งปิดทุกจอจากเครื่องหลัก (ปิดแล้ว $stopped จอ)")
+        pushWorkerSnapshotIfNeeded(repository.settingsFlow.first())
         pushOverlayRowsSnapshot()
     }
 
@@ -1262,6 +1362,7 @@ class WatchdogForegroundService : Service() {
             lastSyncedFarmingIds.remove(entryIdToRelease)
         }
         WatchdogRuntimeHub.addLog("REMOTE", "สั่งล็อกเอาต์ ${targetAcc.displayLabel} และคืนจอว่างแล้ว")
+        pushWorkerSnapshotIfNeeded(settings)
         pushOverlayRowsSnapshot()
     }
 
@@ -1457,6 +1558,7 @@ class WatchdogForegroundService : Service() {
         }
 
         WatchdogRuntimeHub.markLaunched(account.packageName, isAutoRejoin = isAutoRejoin)
+        pushWorkerSnapshotIfNeeded(settings)
         val result = RobloxLauncher.launchClone(
             context = applicationContext,
             account = account,

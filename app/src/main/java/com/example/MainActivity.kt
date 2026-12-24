@@ -436,6 +436,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onCopyLuaScript = viewModel::copyLuaScriptToClipboard,
                             onDeviceModeChange = viewModel::updateDeviceMode,
                             onFollowMasterChange = viewModel::setFollowMaster,
+                            onPullMasterConfig = { viewModel.pullRemoteConfigFromCloud(showFeedback = true) },
                             onSaveSyncConfig = viewModel::saveSyncConfig,
                             onTestFirebaseConnection = viewModel::testFirebaseConnection,
                             modeSwitcher = modeSwitcherPill

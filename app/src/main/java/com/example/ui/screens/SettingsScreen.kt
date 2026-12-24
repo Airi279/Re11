@@ -134,6 +134,7 @@ fun SettingsScreen(
     onCopyLuaScript: () -> Unit,
     onDeviceModeChange: (DeviceMode) -> Unit,
     onFollowMasterChange: (Boolean) -> Unit,
+    onPullMasterConfig: () -> Unit = {},
     onSaveSyncConfig: (String, String, String) -> Unit,
     onTestFirebaseConnection: (String, String) -> Unit,
     modeSwitcher: @Composable () -> Unit,
@@ -182,6 +183,7 @@ fun SettingsScreen(
                     settings = settings,
                     isBusy = isBusy,
                     onFollowMasterChange = onFollowMasterChange,
+                    onPullMasterConfig = onPullMasterConfig,
                     onSaveSyncConfig = onSaveSyncConfig,
                     onTestConnection = onTestFirebaseConnection
                 )
@@ -765,6 +767,7 @@ private fun DeviceModeAndSyncCard(
     settings: WatchdogSettings,
     isBusy: Boolean,
     onFollowMasterChange: (Boolean) -> Unit,
+    onPullMasterConfig: () -> Unit,
     onSaveSyncConfig: (String, String, String) -> Unit,
     onTestConnection: (String, String) -> Unit
 ) {
@@ -796,9 +799,9 @@ private fun DeviceModeAndSyncCard(
             modifier = Modifier.fillMaxWidth()
         ) {
             ToggleOptionRow(
-                title = "ดึงการตั้งค่าและไอดีจากเครื่องหลัก",
+                title = "ตั้งค่าตามเครื่องหลัก (Master)",
                 subtitle = if (settings.followMaster) {
-                    "เปิดอยู่ • ตั้งค่าด้านล่างล็อกเป็นสีเทาและรับค่าจากเครื่องหลักอัตโนมัติ"
+                    "โหลดครั้งเดียวตอนเริ่มแอป หรือกดปุ่มดึงด้านล่าง (ประหยัดโควต้า)"
                 } else {
                     "ปิดอยู่ • แก้เลขแมพ สคริปต์ และเวลาเองในเครื่องนี้ได้"
                 },
@@ -806,6 +809,33 @@ private fun DeviceModeAndSyncCard(
                 onCheckedChange = onFollowMasterChange,
                 testTag = "follow_master_switch"
             )
+        }
+
+        if (settings.followMaster) {
+            OutlinedButton(
+                onClick = onPullMasterConfig,
+                enabled = settings.isSyncConfigured && !isBusy,
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .testTag("pull_master_config_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CloudSync,
+                    contentDescription = null,
+                    tint = EmeraldPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "บันทึกตั้งค่าตาม Master (ดึง 1 ครั้ง)",
+                    color = EmeraldPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
         OutlinedTextField(

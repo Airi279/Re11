@@ -779,16 +779,30 @@ export default function App() {
                 >
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] font-semibold text-[#FFF8E7]">
-                      ดึงการตั้งค่าและไอดีจากเครื่องหลัก
+                      ตั้งค่าตามเครื่องหลัก (Master)
                     </div>
                     <div className="text-[11.5px] text-[#A68974] mt-0.5">
                       {followMaster
-                        ? 'เปิดอยู่ • ตั้งค่าด้านล่างล็อกเป็นสีเทาและรับค่าจากเครื่องหลักอัตโนมัติ'
+                        ? 'โหลดครั้งเดียวตอนเริ่มแอป หรือกดปุ่มดึงด้านล่าง (ประหยัดโควต้า)'
                         : 'ปิดอยู่ • แก้เลขแมพ สคริปต์ และเวลาเองในเครื่องนี้ได้'}
                     </div>
                   </div>
                   <ToggleSwitch checked={followMaster} onChange={setFollowMaster} />
                 </div>
+
+                {followMaster && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      addLog('CONFIG', 'บันทึกการตั้งค่าตาม Master เรียบร้อยแล้ว');
+                      showToast('ดึงและบันทึกการตั้งค่าตาม Master แล้ว');
+                    }}
+                    className="w-full h-[46px] rounded-full bg-transparent border border-[#4ADE80]/65 text-[#4ADE80] text-[13px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer hover:bg-[#173624]/60"
+                  >
+                    <Cloud className="w-4 h-4" />
+                    <span>บันทึกตั้งค่าตาม Master (ดึง 1 ครั้ง)</span>
+                  </button>
+                )}
 
                 <div className="space-y-1">
                   <label className="text-[11px] text-[#D7C0AE]">
