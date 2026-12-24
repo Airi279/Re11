@@ -341,48 +341,241 @@ object RootHelper {
         return if (res.exitCode == 0 && res.output.isNotBlank()) res.output else null
     }
 
+    private const val LAYOUT_CACHE_PREFS = "layout_xml_cache"
+    private const val LAYOUT_CACHE_PREFIX = "xml_path_"
+    private val LAYOUT_USER_ID_REGEX = Regex("""^/data/(?:user|user_de)/(\d+)/""")
+    private val DUMPSYS_DATA_DIR_REGEX = Regex("""\bdataDir=(/[^\s]+)""")
+
+    private data class LayoutXmlTarget(val path: String, val userId: Int, val fromCache: Boolean = false)
+
+    private fun extractUserIdFromPath(path: String, fallbackUserId: Int): Int =
+        LAYOUT_USER_ID_REGEX.find(path)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: fallbackUserId
+
+    private fun getCachedLayoutXmlPath(context: Context, packageName: String): String? =
+        runCatching {
+            context.getSharedPreferences(LAYOUT_CACHE_PREFS, Context.MODE_PRIVATE)
+                .getString(LAYOUT_CACHE_PREFIX + packageName, null)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+
+    private fun saveCachedLayoutXmlPath(context: Context, packageName: String, path: String) {
+        runCatching {
+            context.getSharedPreferences(LAYOUT_CACHE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(LAYOUT_CACHE_PREFIX + packageName, path)
+                .apply()
+        }
+    }
+
+    private fun clearCachedLayoutXmlPath(context: Context, packageName: String) {
+        runCatching {
+            context.getSharedPreferences(LAYOUT_CACHE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .remove(LAYOUT_CACHE_PREFIX + packageName)
+                .apply()
+        }
+    }
+
+    private fun isValidLayoutXmlFile(path: String, userId: Int): LayoutXmlTarget? {
+        if (!path.startsWith("/") || path.contains("..") || path.contains("backup", ignoreCase = true)) {
+            return null
+        }
+        val fileName = path.substringAfterLast('/')
+        if (!LAYOUT_XML_NAME_REGEX.matches(fileName)) return null
+        val qPath = shQuote(path)
+        val checkCmd =
+            "if [ -f $qPath ]; then " +
+                "size=\$(wc -c < $qPath 2>/dev/null | tr -d ' ' || stat -c '%s' $qPath 2>/dev/null || echo 0); " +
+                "if [ -n \"\$size\" ] && [ \"\$size\" -le $MAX_LAYOUT_XML_BYTES ]; then echo OK; fi; " +
+                "fi"
+        if (runSuCommand(checkCmd, timeoutSec = 5L).output.trim() != "OK") return null
+        val xml = readRootFileText(path) ?: return null
+        if (!hasAppClonerCurrentWindowKeys(xml)) return null
+        return LayoutXmlTarget(path = path, userId = extractUserIdFromPath(path, userId), fromCache = true)
+    }
+
+    private fun discoverPackageDataDirs(context: Context, packageName: String, userId: Int): List<String> {
+        val rawCandidates = linkedSetOf<String>()
+
+        // 1. Real dataDir directly from Android PackageManager
+        runCatching {
+            context.packageManager.getApplicationInfo(packageName, 0).dataDir
+        }.getOrNull()?.trim()?.trimEnd('/')?.takeIf { it.startsWith("/") }?.let {
+            rawCandidates.add(it)
+        }
+
+        // 2. Real dataDir(s) from dumpsys package (covers secondary users / work profiles / ROM paths)
+        val qPkg = shQuote(packageName)
+        val dumpRes = runSuCommand("dumpsys package $qPkg 2>/dev/null | grep 'dataDir='", timeoutSec = 6L)
+        if (dumpRes.exitCode == 0 && dumpRes.output.isNotBlank()) {
+            DUMPSYS_DATA_DIR_REGEX.findAll(dumpRes.output).forEach { m ->
+                val dir = m.groupValues[1].trim().trimEnd('/')
+                if (dir.startsWith("/") && dir.endsWith("/$packageName")) {
+                    rawCandidates.add(dir)
+                }
+            }
+        }
+
+        // 3. Standard Android user/data/DE paths + wildcard fallback across user profiles
+        val discoverCmd = buildString {
+            append("for d in ")
+            rawCandidates.forEach { append(shQuote(it)).append(' ') }
+            append("/data/user/").append(userId).append('/').append(qPkg).append(' ')
+            if (userId == 0) append("/data/data/").append(qPkg).append(' ')
+            append("/data/user/*/").append(qPkg).append(' ')
+            append("/data/user_de/*/").append(qPkg)
+            append("; do ")
+            append("[ -d \"\$d\" ] || continue; ")
+            append("real=\$(readlink -f \"\$d\" 2>/dev/null || echo \"\$d\"); ")
+            append("echo \"\$real|\$d\"; ")
+            append("done")
+        }
+
+        val dirsByCanonical = linkedMapOf<String, String>()
+        runSuCommand(discoverCmd, timeoutSec = 6L).output
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.contains('|') }
+            .forEach { line ->
+                val sep = line.indexOf('|')
+                val canonical = line.substring(0, sep).trim().trimEnd('/')
+                val dir = line.substring(sep + 1).trim().trimEnd('/')
+                if (dir.startsWith("/") && dir.endsWith("/$packageName")) {
+                    val key = canonical.ifBlank { dir }
+                    dirsByCanonical.putIfAbsent(key, dir)
+                }
+            }
+        return dirsByCanonical.values.toList()
+    }
+
+    private fun scanXmlCandidates(
+        searchRoot: String,
+        maxDepth: Int,
+        pruneHeavyDirs: Boolean,
+        fallbackUserId: Int,
+        candidatesByCanonical: LinkedHashMap<String, LayoutXmlTarget>
+    ) {
+        val qRoot = shQuote(searchRoot)
+        val pruneClause = if (pruneHeavyDirs) {
+            "\\( -name 'cache' -o -name 'code_cache' -o -name 'lib' -o -name 'app_webview' -o -name 'WebView' -o -name 'no_backup' -o -name 'oat' -o -name 'shared_prefs' \\) -prune -o "
+        } else {
+            ""
+        }
+        val scanCmd =
+            "find $qRoot -maxdepth $maxDepth $pruneClause -type f -name '*.xml' 2>/dev/null | while IFS= read -r f; do " +
+                "case \"\$f\" in *layout-backup*|*noka-layout-backup*) continue ;; esac; " +
+                "size=\$(wc -c < \"\$f\" 2>/dev/null | tr -d ' ' || stat -c '%s' \"\$f\" 2>/dev/null || echo 0); " +
+                "[ -n \"\$size\" ] && [ \"\$size\" -le $MAX_LAYOUT_XML_BYTES ] || continue; " +
+                "if grep -q 'app_cloner_current_window_' \"\$f\" 2>/dev/null; then " +
+                "real=\$(readlink -f \"\$f\" 2>/dev/null || echo \"\$f\"); " +
+                "echo \"\$real|\$f\"; " +
+                "fi; " +
+                "done"
+        val scanRes = runSuCommand(scanCmd, timeoutSec = 10L)
+        val prefix = "$searchRoot/"
+        scanRes.output
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.contains('|') }
+            .forEach { line ->
+                val sep = line.indexOf('|')
+                val canonical = line.substring(0, sep).trim()
+                val path = line.substring(sep + 1).trim()
+                if (!path.startsWith(prefix)) return@forEach
+                val rel = path.removePrefix(prefix)
+                if (rel.contains("..") || rel.contains("backup", ignoreCase = true)) return@forEach
+                val fileName = rel.substringAfterLast('/')
+                if (!LAYOUT_XML_NAME_REGEX.matches(fileName)) return@forEach
+                val key = canonical.ifBlank { path }
+                if (!candidatesByCanonical.containsKey(key)) {
+                    val detectedUid = extractUserIdFromPath(canonical.ifBlank { path }, fallbackUserId)
+                    candidatesByCanonical[key] = LayoutXmlTarget(path = path, userId = detectedUid)
+                }
+            }
+    }
+
+    private fun waitForProcessExit(packageName: String, userId: Int = 0, maxWaitMs: Long = 1000L) {
+        val stopCmd = if (userId > 0) {
+            "am force-stop --user $userId ${shQuote(packageName)}"
+        } else {
+            "am force-stop ${shQuote(packageName)}"
+        }
+        val qPkg = shQuote(packageName)
+        val steps = (maxWaitMs / 150L).coerceAtLeast(1L)
+        val cmd = "$stopCmd; " +
+            "i=0; while [ \"\$i\" -lt $steps ]; do " +
+            "if ! pidof $qPkg >/dev/null 2>&1; then break; fi; " +
+            "sleep 0.15; i=\$((i+1)); " +
+            "done; sleep 0.15"
+        runSuCommand(cmd, timeoutSec = 8L)
+    }
+
     /**
-     * Locates the unique App Cloner floating-window shared_prefs XML for a clone package,
-     * matching RoyXer's `app_cloner_current_window_` detection logic.
+     * Locates the unique App Cloner floating-window XML for a clone package using:
+     * 1. Cached path fast-path (zero scanning when file hasn't moved)
+     * 2. Real Android `dataDir` discovery (`PackageManager` + `dumpsys package` + user/DE wildcards)
+     * 3. Two-tier scan: fast `shared_prefs` scan, then full `dataDir` fallback (excluding heavy dirs)
      */
-    private fun findAppClonerLayoutXml(packageName: String, userId: Int = 0): Result<String> {
+    private fun findAppClonerLayoutXml(
+        context: Context,
+        packageName: String,
+        userId: Int = 0
+    ): Result<LayoutXmlTarget> {
         if (!isValidPackageName(packageName)) {
             return Result.failure(IllegalArgumentException("ชื่อแพ็กเกจไม่ถูกต้อง"))
         }
-        val prefsDirs = buildList {
-            add("/data/user/$userId/$packageName/shared_prefs")
-            if (userId == 0) add("/data/data/$packageName/shared_prefs")
-        }.distinct()
 
-        val candidates = linkedSetOf<String>()
-        for (prefsDir in prefsDirs) {
-            val qDir = shQuote(prefsDir)
-            val scanCmd =
-                "for f in $qDir/*.xml; do " +
-                    "[ -f \"\$f\" ] || continue; " +
-                    "size=\$(wc -c < \"\$f\" 2>/dev/null | tr -d ' ' || stat -c '%s' \"\$f\" 2>/dev/null || echo 0); " +
-                    "[ -n \"\$size\" ] && [ \"\$size\" -le $MAX_LAYOUT_XML_BYTES ] || continue; " +
-                    "if grep -q 'app_cloner_current_window_' \"\$f\" 2>/dev/null; then echo \"\$f\"; fi; " +
-                    "done"
-            val scanRes = runSuCommand(scanCmd, timeoutSec = 8L)
-            val prefix = "$prefsDir/"
-            scanRes.output
-                .lineSequence()
-                .map { it.trim() }
-                .filter { path ->
-                    path.startsWith(prefix) &&
-                        !path.contains("layout-backup") &&
-                        LAYOUT_XML_NAME_REGEX.matches(path.removePrefix(prefix))
-                }
-                .forEach { candidates.add(it) }
-            if (candidates.isNotEmpty()) break
+        // Fast path: reuse last known valid XML path if it still exists with App Cloner window keys
+        val cachedPath = getCachedLayoutXmlPath(context, packageName)
+        if (cachedPath != null) {
+            val cachedTarget = isValidLayoutXmlFile(cachedPath, userId)
+            if (cachedTarget != null) {
+                return Result.success(cachedTarget)
+            }
+            clearCachedLayoutXmlPath(context, packageName)
         }
 
+        val dataDirs = discoverPackageDataDirs(context, packageName, userId)
+        if (dataDirs.isEmpty()) {
+            return Result.failure(
+                IllegalStateException("ไม่พบโฟลเดอร์ข้อมูลของ $packageName ในเครื่อง (ลองเปิดโคลน 1 ครั้ง)")
+            )
+        }
+
+        val candidatesByCanonical = linkedMapOf<String, LayoutXmlTarget>()
+
+        // Pass 1 (fast): scan shared_prefs inside every discovered dataDir
+        for (dataDir in dataDirs) {
+            val prefsDir = "$dataDir/shared_prefs"
+            scanXmlCandidates(
+                searchRoot = prefsDir,
+                maxDepth = 2,
+                pruneHeavyDirs = false,
+                fallbackUserId = userId,
+                candidatesByCanonical = candidatesByCanonical
+            )
+        }
+
+        // Pass 2 (fallback): only if not found in shared_prefs, scan the rest of dataDir
+        if (candidatesByCanonical.isEmpty()) {
+            for (dataDir in dataDirs) {
+                scanXmlCandidates(
+                    searchRoot = dataDir,
+                    maxDepth = 4,
+                    pruneHeavyDirs = true,
+                    fallbackUserId = userId,
+                    candidatesByCanonical = candidatesByCanonical
+                )
+            }
+        }
+
+        val candidates = candidatesByCanonical.values.toList()
         if (candidates.size > 100) {
             return Result.failure(IllegalStateException("พบไฟล์ตั้งค่ามากเกินไป"))
         }
-        val validMatches = candidates.filter { path ->
-            val xml = readRootFileText(path) ?: return@filter false
+        val validMatches = candidates.filter { target ->
+            val xml = readRootFileText(target.path) ?: return@filter false
             hasAppClonerCurrentWindowKeys(xml)
         }
         return when {
@@ -392,13 +585,17 @@ object RootHelper {
             validMatches.size > 1 -> Result.failure(
                 IllegalStateException("พบไฟล์เลย์เอาต์หลายไฟล์ จึงไม่แก้ไขเพื่อความปลอดภัย")
             )
-            else -> Result.success(validMatches.first())
+            else -> {
+                val found = validMatches.first()
+                saveCachedLayoutXmlPath(context, packageName, found.path)
+                Result.success(found)
+            }
         }
     }
 
     /**
      * Patches App Cloner's `app_cloner_{current,original}_window_{left,top,right,bottom}` XML keys
-     * with atomic backup + SELinux restorecon + read-back verification (matching RoyXer).
+     * with cached/real-dataDir lookup + force-stop wait + atomic backup + SELinux restorecon + read-back verification.
      */
     fun applyAppClonerFloatingBounds(
         context: Context,
@@ -414,16 +611,12 @@ object RootHelper {
             return Result.failure(IllegalArgumentException("ขอบเขตหน้าต่างไม่ถูกต้อง"))
         }
 
-        val targetPath = findAppClonerLayoutXml(packageName, userId).getOrElse {
+        val target = findAppClonerLayoutXml(context, packageName, userId).getOrElse {
             return Result.failure(it)
         }
+        val targetPath = target.path
         if (stopFirst) {
-            val stopCmd = if (userId > 0) {
-                "am force-stop --user $userId ${shQuote(packageName)}"
-            } else {
-                "am force-stop ${shQuote(packageName)}"
-            }
-            runSuCommand(stopCmd, timeoutSec = 6L)
+            waitForProcessExit(packageName, target.userId)
         }
 
         val originalXml = readRootFileText(targetPath)
@@ -623,9 +816,67 @@ object RootHelper {
     private fun findTaskIdForPackage(packageName: String): Int? =
         extractTaskIdsByPackage(listOf(packageName))[packageName]
 
+    private val WINDOWING_MODE_REGEX = Regex("""\bwindowingMode=(\d+)""")
+
+    /**
+     * Resets any clone task currently stuck in Android Freeform windowingMode (5 / mode=freeform)
+     * back to fullscreen (1) so Android removes the white caption bar (`[] ×`).
+     */
+    fun clearStuckFreeformTasks(packageNames: List<String>): Int {
+        val valid = packageNames.filter { isValidPackageName(it) }.distinct()
+        if (valid.isEmpty()) return 0
+        val dump = runSuCommand("dumpsys activity activities", timeoutSec = 8L)
+        if (dump.exitCode != 0 || dump.output.isBlank()) return 0
+
+        val targets = valid.associateWith { buildPackageBoundaryRegex(it) }
+        val freeformTaskIds = linkedSetOf<Int>()
+        var currentTaskId: Int? = null
+        var isHomeTask = false
+        var isFreeformTask = false
+        var matchesTarget = false
+
+        fun flushCurrentTask() {
+            val tid = currentTaskId ?: return
+            if (!isHomeTask && isFreeformTask && matchesTarget) {
+                freeformTaskIds.add(tid)
+            }
+        }
+
+        for (rawLine in dump.output.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.contains("Task{") || trimmed.startsWith("* Task") || trimmed.contains("taskId=")) {
+                val id = STRICT_TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (id != null && id > 0 && id != currentTaskId) {
+                    flushCurrentTask()
+                    currentTaskId = id
+                    isHomeTask = trimmed.contains("type=home", ignoreCase = true)
+                    isFreeformTask = false
+                    matchesTarget = false
+                }
+            }
+            if (currentTaskId == null) continue
+            val mode = WINDOWING_MODE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (mode == 5 || trimmed.contains("mode=freeform", ignoreCase = true)) {
+                isFreeformTask = true
+            }
+            if (!matchesTarget && targets.values.any { it.containsMatchIn(trimmed) }) {
+                matchesTarget = true
+            }
+        }
+        flushCurrentTask()
+
+        if (freeformTaskIds.isEmpty()) return 0
+        val cmd = freeformTaskIds.joinToString("; ") { tid ->
+            "(am task set-windowing-mode $tid 1 >/dev/null 2>&1 || cmd activity task set-windowing-mode $tid 1 >/dev/null 2>&1 || true)"
+        }
+        runSuCommand(cmd, timeoutSec = 8L)
+        return freeformTaskIds.size
+    }
+
     /**
      * Arranges clone windows strictly using RoyXer's App Cloner floating-window XML layout
-     * (never forcing Android Freeform mode or changing device rotation).
+     * (never forcing Android Freeform mode or leaving the white caption bar).
      */
     suspend fun tileCloneWindows(
         context: Context,
@@ -643,8 +894,9 @@ object RootHelper {
             )
         }
 
-        // Always turn off Android Freeform global flags so the white Freeform bar stops wrapping App Cloner windows
+        // Always turn off Android Freeform global flags and clear any tasks stuck in mode 5
         disableFreeformWindowSupport()
+        clearStuckFreeformTasks(packageNames)
         if (arrangeAppClonerXml) {
             lockLandscapeOnce()
             kotlinx.coroutines.delay(350L)
@@ -676,7 +928,7 @@ object RootHelper {
                 } else {
                     lastError = xmlRes.exceptionOrNull()?.message.orEmpty()
                 }
-            } else if (findAppClonerLayoutXml(pkg).isSuccess) {
+            } else if (findAppClonerLayoutXml(context, pkg).isSuccess) {
                 xmlArranged++
             }
         }

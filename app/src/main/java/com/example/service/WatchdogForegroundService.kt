@@ -380,7 +380,9 @@ class WatchdogForegroundService : Service() {
                 DeltaKeyHelper.grantBackgroundClipboardPermission(applicationContext.packageName)
             }
             if (!skipInitialTile && initialRooted && initialSettings.autoTileWindows && !WatchdogRuntimeHub.isLaunchingAll.value) {
+                val enabledPkgs = repository.accountsFlow.first().filter { it.enabled }.map { it.packageName }
                 RootHelper.disableFreeformWindowSupport()
+                RootHelper.clearStuckFreeformTasks(enabledPkgs)
                 RootHelper.lockLandscapeOnce()
             }
 
@@ -1417,6 +1419,7 @@ class WatchdogForegroundService : Service() {
 
                 if (rooted && settings.autoTileWindows) {
                     RootHelper.disableFreeformWindowSupport()
+                    RootHelper.clearStuckFreeformTasks(enabled.map { it.packageName })
                     RootHelper.lockLandscapeOnce()
                     delay(500L)
                 }
@@ -1498,10 +1501,10 @@ class WatchdogForegroundService : Service() {
                 packageName = account.packageName,
                 bounds = freeformBounds,
                 stopFirst = true
-            ).onSuccess {
+            ).onSuccess { xmlPath ->
                 WatchdogRuntimeHub.addLog(
                     account.packageName,
-                    "จัดพิกัดหน้าต่างลอย [${freeformBounds.left},${freeformBounds.top},${freeformBounds.right},${freeformBounds.bottom}] สำเร็จ"
+                    "จัดพิกัด [${freeformBounds.left},${freeformBounds.top},${freeformBounds.right},${freeformBounds.bottom}] -> ${xmlPath.substringAfterLast('/')}"
                 )
             }.onFailure { err ->
                 WatchdogRuntimeHub.addLog(
@@ -1511,6 +1514,11 @@ class WatchdogForegroundService : Service() {
                 )
             }.isSuccess
         } else false
+
+        if (!appliedFloatingXml && rooted && settings.autoTileWindows && !isAutoRejoin) {
+            RootHelper.forceStopPackage(account.packageName)
+            delay(250L)
+        }
 
         if (rooted && (settings.autoLowGraphics || settings.autoMuteAudio)) {
             RootHelper.applyRobloxLowGraphicsAndMute(
