@@ -135,6 +135,9 @@ fun MasterDashboardScreen(
     val verifyEntries = remember(vaultEntries) {
         vaultEntries.filter { it.category == VaultCategory.NEED_VERIFY }
     }
+    val invalidEntries = remember(vaultEntries) {
+        vaultEntries.filter { it.category == VaultCategory.INVALID }
+    }
     val onlineWorkers = remember(workers, nowMs) {
         workers.filter { (nowMs - it.updatedAtMs) < 5 * 60_000L }
     }
@@ -250,31 +253,50 @@ fun MasterDashboardScreen(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onGoToVault),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        MasterMetricPill(
-                            label = "จอว่าง",
-                            value = "$totalFreeSlots",
-                            accent = CyanSecondary,
-                            bg = CyanContainer,
-                            modifier = Modifier.weight(1f)
+                        Text(
+                            text = "สถานะคุกกี้ (รวม ${vaultEntries.size} ใบ)",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = TextSecondary
                         )
-                        MasterMetricPill(
-                            label = "พร้อมใช้",
-                            value = "${readyEntries.size}",
-                            accent = EmeraldPrimary,
-                            bg = EmeraldContainer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        MasterMetricPill(
-                            label = "ติดยืนยัน",
-                            value = "${verifyEntries.size}",
-                            accent = AmberWarning,
-                            bg = AmberContainer,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            MasterMetricPill(
+                                label = "พร้อมส่ง",
+                                value = "${readyEntries.size}",
+                                accent = EmeraldPrimary,
+                                bg = EmeraldContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MasterMetricPill(
+                                label = "ใช้อยู่",
+                                value = "${farmingEntries.size}",
+                                accent = CyanSecondary,
+                                bg = CyanContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MasterMetricPill(
+                                label = "ติดยืนยัน",
+                                value = "${verifyEntries.size}",
+                                accent = AmberWarning,
+                                bg = AmberContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MasterMetricPill(
+                                label = "เสีย",
+                                value = "${invalidEntries.size}",
+                                accent = CrimsonError,
+                                bg = CrimsonContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
                     // Primary Action: Deploy All Free Slots
