@@ -3,9 +3,12 @@ package com.example.system
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
+import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.TypedValue
 import android.view.WindowManager
 import com.example.data.CloneAccount
 import com.example.data.CookieBatchResult
@@ -14,9 +17,21 @@ import com.example.data.CookieInjectResult
 import com.example.data.WindowTileResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import org.xml.sax.InputSource
 import java.io.File
+import java.io.StringReader
+import java.io.StringWriter
 import java.util.concurrent.TimeUnit
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.ln
 import kotlin.math.sqrt
 
 object RootHelper {
@@ -88,68 +103,345 @@ object RootHelper {
         return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
     }
 
+    private const val LAYOUT_GAP_PX = 8
+    private const val LAYOUT_TARGET_ASPECT = 1.25
+    private const val LAYOUT_MIN_CELL_W = 80
+    private const val LAYOUT_MIN_CELL_H = 45
+    private const val MAX_LAYOUT_XML_BYTES = 131_072
+    private val WM_SIZE_REGEX = Regex("""(?:Physical|Override) size:\s*(\d+)x(\d+)""")
+    private val SURFACE_ORIENTATION_REGEX = Regex("""SurfaceOrientation:\s*([0-3])""")
+    private val LAYOUT_XML_NAME_REGEX = Regex("""[A-Za-z0-9_.-]+\.xml""")
+    private val LAYOUT_SIDES = arrayOf("left", "top", "right", "bottom")
+    private val LAYOUT_SCOPES = arrayOf("current", "original")
+
+    private fun dpToPx(context: Context, dp: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        dp.toFloat(),
+        context.resources.displayMetrics
+    ).toInt()
+
     /**
-     * Calculates evenly distributed grid Rect bounds matching the real device display dimensions.
+     * Reads real screen dimensions using WindowManager first, then falls back to `wm size`
+     * + `dumpsys input` SurfaceOrientation (swapping W/H on 90°/270° rotation), matching RoyXer.
+     */
+    private fun readDisplaySize(context: Context): Pair<Int, Int> {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val b = wm.maximumWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val pt = Point()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealSize(pt)
+                if (pt.x >= 100 && pt.y >= 100) {
+                    pt.x to pt.y
+                } else {
+                    val dm = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    wm.defaultDisplay?.getRealMetrics(dm)
+                    dm.widthPixels to dm.heightPixels
+                }
+            }
+            if (w >= 100 && h >= 100) return w to h
+        }
+
+        val wmRes = runSuCommand("wm size", timeoutSec = 5L)
+        var parsedW = 0
+        var parsedH = 0
+        if (wmRes.exitCode == 0 && wmRes.output.isNotBlank()) {
+            WM_SIZE_REGEX.findAll(wmRes.output).forEach { m ->
+                parsedW = m.groupValues[1].toIntOrNull() ?: parsedW
+                parsedH = m.groupValues[2].toIntOrNull() ?: parsedH
+            }
+        }
+        if (parsedW < 100 || parsedH < 100) return 1080 to 1920
+
+        val inputRes = runSuCommand("dumpsys input", timeoutSec = 5L)
+        val orientation = if (inputRes.exitCode == 0) {
+            SURFACE_ORIENTATION_REGEX.find(inputRes.output)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        } else 0
+        return if (orientation % 2 == 1) parsedH to parsedW else parsedW to parsedH
+    }
+
+    private fun readSafeVerticalInsets(context: Context): Pair<Int, Int> {
+        val res = context.resources
+        var safeTop = dpToPx(context, 24)
+        var safeBottom = dpToPx(context, 24)
+
+        val statusId = res.getIdentifier("status_bar_height", "dimen", "android")
+        if (statusId > 0) {
+            safeTop = res.getDimensionPixelSize(statusId)
+        }
+        val navId = res.getIdentifier("navigation_bar_height", "dimen", "android")
+        if (navId > 0) {
+            safeBottom = res.getDimensionPixelSize(navId)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)) {
+            safeBottom += dpToPx(context, 128) + LAYOUT_GAP_PX
+        }
+        return safeTop.coerceAtLeast(0) to safeBottom.coerceAtLeast(0)
+    }
+
+    /**
+     * Computes grid Rect bounds using the exact RoyXer layout algorithm:
+     * 8px gap, status/nav (+ overlay reserve when permitted), minimizing
+     * `2.0 * emptySlotRatio + |ln((cellW / cellH) / 1.25)|`.
      */
     fun computeGridBounds(context: Context, count: Int): List<Rect> {
         if (count <= 0) return emptyList()
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val (screenW, screenH) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.maximumWindowMetrics.bounds
-            val w = if (bounds.width() > 0) bounds.width() else 1080
-            val h = if (bounds.height() > 0) bounds.height() else 1920
-            w to h
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay?.getRealMetrics(dm)
-            val w = if (dm.widthPixels > 0) dm.widthPixels else 1080
-            val h = if (dm.heightPixels > 0) dm.heightPixels else 1920
-            w to h
-        }
+        val safeCount = count.coerceAtMost(100)
+        val (screenW, screenH) = readDisplaySize(context)
+        val (safeTop, safeBottom) = readSafeVerticalInsets(context)
+        return computeGridBoundsForDisplay(screenW, screenH, safeCount, safeTop, safeBottom)
+    }
 
-        // Safe vertical margins for status bar / floating bar / nav bar
-        val topMargin = (screenH * 0.04f).toInt()
-        val bottomMargin = (screenH * 0.06f).toInt()
-        val usableH = (screenH - topMargin - bottomMargin).coerceAtLeast(400)
+    private fun computeGridBoundsForDisplay(
+        screenW: Int,
+        screenH: Int,
+        count: Int,
+        safeTop: Int,
+        safeBottom: Int
+    ): List<Rect> {
+        if (count <= 0) return emptyList()
+        val gap = LAYOUT_GAP_PX
+        val usableH = (screenH - safeTop - safeBottom).coerceAtLeast(100)
 
-        val isLandscape = screenW > screenH
-        val cols: Int
-        val rows: Int
-        when {
-            count == 1 -> {
-                cols = 1; rows = 1
-            }
-            count == 2 -> {
-                if (isLandscape) { cols = 2; rows = 1 } else { cols = 1; rows = 2 }
-            }
-            count <= 4 -> {
-                cols = 2; rows = 2
-            }
-            else -> {
-                val base = ceil(sqrt(count.toDouble())).toInt()
-                if (isLandscape) {
-                    cols = base
-                    rows = ceil(count.toDouble() / cols).toInt()
-                } else {
-                    rows = base
-                    cols = ceil(count.toDouble() / rows).toInt()
-                }
+        var bestCols = 0
+        var bestScore = Double.POSITIVE_INFINITY
+        for (cols in 1..count) {
+            val rows = (count + cols - 1) / cols
+            val cellW = (screenW - (cols + 1) * gap) / cols
+            val cellH = (usableH - (rows + 1) * gap) / rows
+            if (cellW < LAYOUT_MIN_CELL_W || cellH < LAYOUT_MIN_CELL_H) continue
+
+            val totalCells = rows * cols
+            val emptyRatio = (totalCells - count).toDouble() / totalCells.toDouble()
+            val aspectErr = abs(ln((cellW.toDouble() / cellH.toDouble()) / LAYOUT_TARGET_ASPECT))
+            val score = 2.0 * emptyRatio + aspectErr
+            if (score < bestScore) {
+                bestScore = score
+                bestCols = cols
             }
         }
 
-        val gap = 6
-        val cellW = ((screenW - gap * (cols + 1)) / cols).coerceAtLeast(240)
-        val cellH = ((usableH - gap * (rows + 1)) / rows).coerceAtLeast(240)
+        if (bestCols == 0) {
+            bestCols = ceil(sqrt(count.toDouble())).toInt().coerceAtLeast(1)
+        }
+        val bestRows = (count + bestCols - 1) / bestCols
+        val availW = (screenW - (bestCols + 1) * gap).coerceAtLeast(bestCols)
+        val availH = (usableH - (bestRows + 1) * gap).coerceAtLeast(bestRows)
 
         return List(count) { index ->
-            val r = index / cols
-            val c = index % cols
-            val left = (gap + c * (cellW + gap)).coerceAtMost((screenW - cellW).coerceAtLeast(0))
-            val top = (topMargin + gap + r * (cellH + gap)).coerceAtMost((screenH - cellH).coerceAtLeast(0))
-            val right = (left + cellW).coerceAtMost(screenW)
-            val bottom = (top + cellH).coerceAtMost(screenH)
+            val col = index % bestCols
+            val row = index / bestCols
+            val cellLeftOffset = gap + col * gap
+            val cellTopOffset = safeTop + gap + row * gap
+            val left = cellLeftOffset + (col * availW) / bestCols
+            val top = cellTopOffset + (row * availH) / bestRows
+            val right = cellLeftOffset + ((col + 1) * availW) / bestCols
+            val bottom = cellTopOffset + ((row + 1) * availH) / bestRows
             Rect(left, top, right, bottom)
+        }
+    }
+
+    private fun parseXmlDocument(xml: String): Document {
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = false
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { isXIncludeAware = false }
+            runCatching { isExpandEntityReferences = false }
+        }
+        return factory.newDocumentBuilder().parse(InputSource(StringReader(xml)))
+    }
+
+    private fun findNamedMapElement(doc: Document, keyName: String): Element? {
+        val root = doc.documentElement ?: return null
+        val children = root.childNodes
+        for (i in 0 until children.length) {
+            val node = children.item(i)
+            if (node is Element && node.getAttribute("name") == keyName) {
+                return node
+            }
+        }
+        return null
+    }
+
+    private fun hasAppClonerCurrentWindowKeys(xml: String): Boolean {
+        return runCatching {
+            val doc = parseXmlDocument(xml)
+            LAYOUT_SIDES.all { side ->
+                findNamedMapElement(doc, "app_cloner_current_window_$side") != null
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun verifyAppClonerWindowBounds(xml: String, bounds: Rect): Boolean {
+        val values = intArrayOf(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        return runCatching {
+            val doc = parseXmlDocument(xml)
+            LAYOUT_SCOPES.all { scope ->
+                LAYOUT_SIDES.indices.all { idx ->
+                    val key = "app_cloner_${scope}_window_${LAYOUT_SIDES[idx]}"
+                    val el = findNamedMapElement(doc, key) ?: return@all false
+                    el.tagName == "int" && el.getAttribute("value") == values[idx].toString()
+                }
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun readRootFileText(path: String): String? {
+        val res = runSuCommand("cat ${shQuote(path)}", timeoutSec = 8L)
+        return if (res.exitCode == 0 && res.output.isNotBlank()) res.output else null
+    }
+
+    /**
+     * Locates the unique App Cloner floating-window shared_prefs XML for a clone package,
+     * matching RoyXer's `app_cloner_current_window_` detection logic.
+     */
+    private fun findAppClonerLayoutXml(packageName: String, userId: Int = 0): Result<String> {
+        if (!isValidPackageName(packageName)) {
+            return Result.failure(IllegalArgumentException("ชื่อแพ็กเกจไม่ถูกต้อง"))
+        }
+        val prefsDir = "/data/user/$userId/$packageName/shared_prefs"
+        val qDir = shQuote(prefsDir)
+        val scanCmd =
+            "for f in $qDir/*.xml; do " +
+                "[ -f \"\$f\" ] || continue; " +
+                "size=\$(stat -c '%s' \"\$f\" 2>/dev/null || echo 999999); " +
+                "[ \"\$size\" -le $MAX_LAYOUT_XML_BYTES ] || continue; " +
+                "grep -l 'app_cloner_current_window_' \"\$f\" 2>/dev/null; " +
+                "done"
+        val scanRes = runSuCommand(scanCmd, timeoutSec = 8L)
+        val prefix = "$prefsDir/"
+        val candidates = scanRes.output
+            .lineSequence()
+            .map { it.trim() }
+            .filter { path ->
+                path.startsWith(prefix) &&
+                    !path.contains("layout-backup") &&
+                    LAYOUT_XML_NAME_REGEX.matches(path.removePrefix(prefix))
+            }
+            .distinct()
+            .toList()
+
+        if (candidates.size > 100) {
+            return Result.failure(IllegalStateException("พบไฟล์ตั้งค่ามากเกินไป"))
+        }
+        val validMatches = candidates.filter { path ->
+            val xml = readRootFileText(path) ?: return@filter false
+            hasAppClonerCurrentWindowKeys(xml)
+        }
+        return when {
+            validMatches.isEmpty() -> Result.failure(
+                IllegalStateException("ไม่พบไฟล์ Floating window ของ App Cloner")
+            )
+            validMatches.size > 1 -> Result.failure(
+                IllegalStateException("พบไฟล์เลย์เอาต์หลายไฟล์ จึงไม่แก้ไขเพื่อความปลอดภัย")
+            )
+            else -> Result.success(validMatches.first())
+        }
+    }
+
+    /**
+     * Patches App Cloner's `app_cloner_{current,original}_window_{left,top,right,bottom}` XML keys
+     * with atomic backup + SELinux restorecon + read-back verification (matching RoyXer).
+     */
+    fun applyAppClonerFloatingBounds(
+        context: Context,
+        packageName: String,
+        bounds: Rect,
+        stopFirst: Boolean = true,
+        userId: Int = 0
+    ): Result<String> {
+        if (!isValidPackageName(packageName)) {
+            return Result.failure(IllegalArgumentException("ชื่อแพ็กเกจไม่ถูกต้อง"))
+        }
+        if (bounds.left < 0 || bounds.top < 0 || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+            return Result.failure(IllegalArgumentException("ขอบเขตหน้าต่างไม่ถูกต้อง"))
+        }
+
+        val targetPath = findAppClonerLayoutXml(packageName, userId).getOrElse {
+            return Result.failure(it)
+        }
+        if (stopFirst) {
+            val stopCmd = if (userId > 0) {
+                "am force-stop --user $userId ${shQuote(packageName)}"
+            } else {
+                "am force-stop ${shQuote(packageName)}"
+            }
+            runSuCommand(stopCmd, timeoutSec = 6L)
+        }
+
+        val originalXml = readRootFileText(targetPath)
+            ?: return Result.failure(IllegalStateException("อ่านไฟล์เลย์เอาต์ไม่สำเร็จ"))
+        if (!hasAppClonerCurrentWindowKeys(originalXml)) {
+            return Result.failure(IllegalStateException("ไม่พบคีย์หน้าต่าง App Cloner"))
+        }
+
+        val values = intArrayOf(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        val doc = runCatching { parseXmlDocument(originalXml) }.getOrElse {
+            return Result.failure(it)
+        }
+        val root = doc.documentElement
+            ?: return Result.failure(IllegalStateException("โครงสร้าง XML ไม่สมบูรณ์"))
+
+        for (scope in LAYOUT_SCOPES) {
+            for (idx in LAYOUT_SIDES.indices) {
+                val key = "app_cloner_${scope}_window_${LAYOUT_SIDES[idx]}"
+                var el = findNamedMapElement(doc, key)
+                if (el == null) {
+                    el = doc.createElement("int")
+                    el.setAttribute("name", key)
+                    root.appendChild(el)
+                } else if (el.tagName != "int") {
+                    return Result.failure(IllegalStateException("ชนิดคีย์ $key ไม่ใช่ int"))
+                }
+                el.setAttribute("value", values[idx].toString())
+            }
+        }
+
+        val patchedXml = runCatching {
+            val transformer = TransformerFactory.newInstance().newTransformer().apply {
+                setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+            }
+            val writer = StringWriter()
+            transformer.transform(DOMSource(doc), StreamResult(writer))
+            writer.toString()
+        }.getOrElse { return Result.failure(it) }
+
+        val tempFile = File.createTempFile("layout-", ".xml", context.cacheDir)
+        val remoteTmp = "$targetPath.tmp"
+        val backupPath = "$targetPath.layout-backup"
+        try {
+            tempFile.writeText(patchedXml, Charsets.UTF_8)
+            val qTarget = shQuote(targetPath)
+            val qBackup = shQuote(backupPath)
+            val qRemoteTmp = shQuote(remoteTmp)
+            val qLocalTmp = shQuote(tempFile.absolutePath)
+
+            val backupCmd = "if [ ! -f $qBackup ]; then cp -p $qTarget $qBackup; fi"
+            runSuCommand(backupCmd, timeoutSec = 10L)
+
+            val writeCmd = "cp -p $qTarget $qRemoteTmp && cat $qLocalTmp > $qRemoteTmp && " +
+                "mv -f $qRemoteTmp $qTarget && rm -f $qLocalTmp"
+            val writeRes = runSuCommand(writeCmd, timeoutSec = 15L)
+            if (writeRes.exitCode != 0) {
+                return Result.failure(IllegalStateException("เขียนไฟล์เลย์เอาต์ไม่สำเร็จ: ${writeRes.output}"))
+            }
+
+            runSuCommand("restorecon $qTarget >/dev/null 2>&1 || true", timeoutSec = 6L)
+
+            val verifyXml = readRootFileText(targetPath).orEmpty()
+            if (!verifyAppClonerWindowBounds(verifyXml, bounds)) {
+                return Result.failure(IllegalStateException("ตรวจสอบไฟล์เลย์เอาต์ไม่ผ่าน (สำรองไว้ที่ $backupPath)"))
+            }
+            return Result.success(targetPath)
+        } finally {
+            runCatching { tempFile.delete() }
+            runSuCommand("rm -f ${shQuote(remoteTmp)} ${shQuote(tempFile.absolutePath)}", timeoutSec = 5L)
         }
     }
 
@@ -281,11 +573,15 @@ object RootHelper {
         extractTaskIdsByPackage(listOf(packageName))[packageName]
 
     /**
-     * Automatically tiles & resizes every running/enabled clone window into a clean screen grid.
+     * Arranges clone windows using RoyXer's App Cloner floating-window XML layout first,
+     * falling back to Android Freeform `am task resize` for non-App-Cloner clones.
+     * Pass `arrangeAppClonerXml = false` for post-launch settle passes so running App Cloner
+     * clones are never force-stopped.
      */
     suspend fun tileCloneWindows(
         context: Context,
-        packageNames: List<String>
+        packageNames: List<String>,
+        arrangeAppClonerXml: Boolean = true
     ): WindowTileResult = withContext(Dispatchers.IO) {
         if (packageNames.isEmpty()) {
             return@withContext WindowTileResult(false, 0, "ยังไม่มีตัวโคลนที่เปิดใช้งาน")
@@ -294,40 +590,80 @@ object RootHelper {
             return@withContext WindowTileResult(
                 false,
                 0,
-                "ต้องใช้สิทธิ์ Root (su) เพื่อจัดขนาดและเรียงหน้าต่าง Freeform อัตโนมัติ"
+                "ต้องใช้สิทธิ์ Root (su) เพื่อจัดเรียงหน้าต่างอัตโนมัติ"
             )
         }
 
-        enableFreeformWindowSupport()
         val gridBounds = computeGridBounds(context, packageNames.size)
-        val taskIds = extractTaskIdsByPackage(packageNames)
-        var tiled = 0
-        var foundTasks = 0
+        var xmlArranged = 0
+        var skippedXmlRunning = 0
+        val freeformFallback = mutableListOf<Pair<String, Rect>>()
+
         packageNames.forEachIndexed { idx, pkg ->
             val bounds = gridBounds[idx]
-            val taskId = taskIds[pkg]
-            if (taskId != null) {
-                foundTasks++
-                if (resizeTaskBounds(taskId, bounds)) {
-                    tiled++
+            if (arrangeAppClonerXml) {
+                val xmlRes = applyAppClonerFloatingBounds(
+                    context = context,
+                    packageName = pkg,
+                    bounds = bounds,
+                    stopFirst = true
+                )
+                if (xmlRes.isSuccess) {
+                    xmlArranged++
+                } else {
+                    freeformFallback.add(pkg to bounds)
+                }
+            } else {
+                if (findAppClonerLayoutXml(pkg).isSuccess) {
+                    skippedXmlRunning++
+                } else {
+                    freeformFallback.add(pkg to bounds)
                 }
             }
         }
+
+        var freeformTiled = 0
+        var foundTasks = 0
+        if (freeformFallback.isNotEmpty()) {
+            enableFreeformWindowSupport()
+            val taskIds = extractTaskIdsByPackage(freeformFallback.map { it.first })
+            for ((pkg, bounds) in freeformFallback) {
+                val taskId = taskIds[pkg]
+                if (taskId != null) {
+                    foundTasks++
+                    if (resizeTaskBounds(taskId, bounds)) {
+                        freeformTiled++
+                    }
+                }
+            }
+        }
+
+        val totalArranged = xmlArranged + freeformTiled
         when {
-            tiled > 0 -> WindowTileResult(
+            !arrangeAppClonerXml && freeformFallback.isEmpty() && skippedXmlRunning > 0 -> WindowTileResult(
                 true,
-                tiled,
-                "จัดขนาดและเรียงหน้าต่างพอดีจอแล้ว $tiled/${packageNames.size} จอ"
+                skippedXmlRunning,
+                "ทุกจอใช้เลย์เอาต์ App Cloner (RoyXer XML) ที่จัดพิกัดไว้แล้ว"
+            )
+            xmlArranged > 0 && freeformTiled == 0 -> WindowTileResult(
+                true,
+                xmlArranged,
+                "จัดเรียงหน้าต่างแบบ RoyXer (App Cloner XML) แล้ว $xmlArranged/${packageNames.size} จอ • จะใช้งานตามพิกัดเมื่อเปิดเกมใหม่"
+            )
+            totalArranged > 0 -> WindowTileResult(
+                true,
+                totalArranged,
+                "จัดเรียงหน้าต่างแล้ว $totalArranged/${packageNames.size} จอ (XML $xmlArranged • Freeform $freeformTiled)"
             )
             foundTasks == 0 -> WindowTileResult(
                 false,
                 0,
-                "ยังไม่พบหน้าต่างเกมที่เปิดอยู่ (กรุณาเปิดเกมก่อนแล้วลองจัดจออีกครั้ง)"
+                "ไม่พบไฟล์ Floating ของ App Cloner และยังไม่พบหน้าต่างเกมที่เปิดอยู่"
             )
             else -> WindowTileResult(
                 false,
                 0,
-                "พบ $foundTasks จอ แต่ ROM/Cloud Phone ไม่ยอมย่อหน้าต่าง (ลองรีบูตเครื่อง 1 ครั้งหลังเปิดโหมด Freeform)"
+                "พบ $foundTasks จอ แต่ ROM/Cloud Phone ไม่ยอมย่อหน้าต่าง (แนะนำเปิด Floating app ใน App Cloner)"
             )
         }
     }

@@ -385,7 +385,8 @@ class WatchdogForegroundService : Service() {
                     RootHelper.enableFreeformWindowSupport()
                     val initialTile = RootHelper.tileCloneWindows(
                         applicationContext,
-                        initialEnabled.map { it.packageName }
+                        initialEnabled.map { it.packageName },
+                        arrangeAppClonerXml = false
                     )
                     if (initialTile.success) {
                         WatchdogRuntimeHub.addLog("TILE", initialTile.message)
@@ -480,7 +481,11 @@ class WatchdogForegroundService : Service() {
 
                 if (rejoinedAny && rooted && settings.autoTileWindows && accounts.isNotEmpty()) {
                     delay(1500L)
-                    val tileRes = RootHelper.tileCloneWindows(applicationContext, accounts.map { it.packageName })
+                    val tileRes = RootHelper.tileCloneWindows(
+                        applicationContext,
+                        accounts.map { it.packageName },
+                        arrangeAppClonerXml = false
+                    )
                     WatchdogRuntimeHub.addLog("TILE", tileRes.message, isError = !tileRes.success)
                 }
 
@@ -1447,15 +1452,19 @@ class WatchdogForegroundService : Service() {
                     "เริ่มเปิดทีละจอทั้งหมด ${enabled.size} จอ (เผื่อพื้นที่ครบทุกจอ • หน่วง ${settings.launchDelaySec} วิ)"
                 )
 
+                val freeformPackages = mutableListOf<String>()
                 enabled.forEachIndexed { index, account ->
                     val slotBounds = gridBounds.getOrNull(index)
-                    launchCloneSafe(
+                    val usedFreeform = launchCloneSafe(
                         account = account,
                         isAutoRejoin = false,
                         settings = settings,
                         freeformBounds = slotBounds,
                         rooted = rooted
                     )
+                    if (usedFreeform) {
+                        freeformPackages.add(account.packageName)
+                    }
                     pushOverlayRowsSnapshot()
 
                     if (index < enabled.lastIndex) {
@@ -1463,16 +1472,22 @@ class WatchdogForegroundService : Service() {
                     }
                 }
 
-                // Dual final passes: guarantee every open window (screen 1, 2, 3...) snaps neatly
-                // even if Roblox finishes transitioning activities a few seconds after launch
-                if (rooted && settings.autoTileWindows) {
-                    val pkgList = enabled.map { it.packageName }
+                // Dual final Freeform settle passes ONLY for clones without App Cloner XML layout
+                if (rooted && settings.autoTileWindows && freeformPackages.isNotEmpty()) {
                     delay(1500L)
-                    val firstTile = RootHelper.tileCloneWindows(applicationContext, pkgList)
+                    val firstTile = RootHelper.tileCloneWindows(
+                        applicationContext,
+                        freeformPackages,
+                        arrangeAppClonerXml = false
+                    )
                     WatchdogRuntimeHub.addLog("TILE", firstTile.message, isError = !firstTile.success)
 
                     delay(3500L)
-                    val secondTile = RootHelper.tileCloneWindows(applicationContext, pkgList)
+                    val secondTile = RootHelper.tileCloneWindows(
+                        applicationContext,
+                        freeformPackages,
+                        arrangeAppClonerXml = false
+                    )
                     if (secondTile.tiledCount > firstTile.tiledCount || (!firstTile.success && secondTile.success)) {
                         WatchdogRuntimeHub.addLog("TILE", secondTile.message, isError = !secondTile.success)
                     }
@@ -1544,9 +1559,24 @@ class WatchdogForegroundService : Service() {
         settings: WatchdogSettings,
         freeformBounds: Rect?,
         rooted: Boolean
-    ) {
+    ): Boolean {
         val shouldTile = rooted && settings.autoTileWindows && freeformBounds != null
-        if (shouldTile) {
+        val appliedFloatingXml = if (shouldTile && freeformBounds != null) {
+            RootHelper.applyAppClonerFloatingBounds(
+                context = applicationContext,
+                packageName = account.packageName,
+                bounds = freeformBounds,
+                stopFirst = true
+            ).onSuccess {
+                WatchdogRuntimeHub.addLog(
+                    account.packageName,
+                    "จัดพิกัดหน้าต่างลอย [${freeformBounds.left},${freeformBounds.top},${freeformBounds.right},${freeformBounds.bottom}] สำเร็จ"
+                )
+            }.isSuccess
+        } else false
+
+        val useFreeformFallback = shouldTile && !appliedFloatingXml
+        if (useFreeformFallback) {
             RootHelper.enableFreeformWindowSupport()
         }
         if (rooted && (settings.autoLowGraphics || settings.autoMuteAudio)) {
@@ -1562,12 +1592,12 @@ class WatchdogForegroundService : Service() {
         val result = RobloxLauncher.launchClone(
             context = applicationContext,
             account = account,
-            freeformBounds = if (settings.autoTileWindows) freeformBounds else null,
-            useRootFreeform = shouldTile
+            freeformBounds = if (useFreeformFallback) freeformBounds else null,
+            useRootFreeform = useFreeformFallback
         )
         result.onSuccess { msg ->
             WatchdogRuntimeHub.addLog(account.packageName, msg, isError = false)
-            if (shouldTile && freeformBounds != null) {
+            if (useFreeformFallback && freeformBounds != null) {
                 settleAndResizeWindow(account.packageName, freeformBounds)
             }
         }.onFailure { err ->
@@ -1577,6 +1607,7 @@ class WatchdogForegroundService : Service() {
                 isError = true
             )
         }
+        return useFreeformFallback
     }
 
     private fun createNotificationChannel() {
