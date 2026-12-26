@@ -987,9 +987,24 @@ object RootVirtualDisplayDaemon {
         val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
         var sentAny = false
         var allOk = true
+        val unicodeBuf = StringBuilder()
+
+        fun flushUnicode() {
+            if (unicodeBuf.isEmpty()) return
+            val chunk = unicodeBuf.toString()
+            unicodeBuf.setLength(0)
+            val now = SystemClock.uptimeMillis()
+            val multi = KeyEvent(now, chunk, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0)
+            setDisp.invoke(multi, displayId)
+            val ok = inject.invoke(im, multi, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+            if (ok) sentAny = true else allOk = false
+            SystemClock.sleep(4L)
+        }
+
         for (ch in text) {
             val mapped = runCatching { kcm.getEvents(charArrayOf(ch)) }.getOrNull()
             if (mapped != null && mapped.isNotEmpty()) {
+                flushUnicode()
                 val baseTime = SystemClock.uptimeMillis()
                 val keyDownTimes = HashMap<Int, Long>(4)
                 for (rawEv in mapped) {
@@ -1015,18 +1030,13 @@ object RootVirtualDisplayDaemon {
                     setDisp.invoke(ev, displayId)
                     val ok = inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_ASYNC) == true
                     if (ok) sentAny = true else allOk = false
-                    SystemClock.sleep(10L)
+                    SystemClock.sleep(2L)
                 }
             } else {
-                // Non-ASCII fallback via ACTION_MULTIPLE targeted to this virtual display
-                val now = SystemClock.uptimeMillis()
-                val multi = KeyEvent(now, ch.toString(), android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0)
-                setDisp.invoke(multi, displayId)
-                val ok = inject.invoke(im, multi, INJECT_INPUT_EVENT_MODE_ASYNC) == true
-                if (ok) sentAny = true else allOk = false
-                SystemClock.sleep(10L)
+                unicodeBuf.append(ch)
             }
         }
+        flushUnicode()
         sentAny && allOk
     } catch (_: Throwable) {
         false

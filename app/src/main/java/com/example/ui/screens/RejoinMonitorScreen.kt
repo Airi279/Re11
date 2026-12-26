@@ -787,6 +787,7 @@ fun RejoinMonitorScreen(
             displayTitle = title,
             // Pass null for demo slots so VirtualDisplayManager.activeViewerPackage and TCP polling stay untouched.
             virtualDisplayId = if (isDemo) null else virtualDisplayIds[pkg],
+            allVirtualDisplayPackages = if (isDemo) emptyList() else virtualDisplayIds.filterValues { it > 0 }.keys.toList(),
             fallbackThumbnail = if (isDemo) demoThumbnails[pkg] else screenThumbnails[pkg],
             metrics = if (isDemo) DemoPreviewClones.metrics[pkg] else cloneMetrics[pkg],
             onFetchFrame = if (isDemo) ({ null }) else onFetchVirtualFrame,

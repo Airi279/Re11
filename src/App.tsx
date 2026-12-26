@@ -6,13 +6,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  ClipboardPaste,
   Cloud,
   CloudUpload,
   Code2,
   Copy,
   Delete,
   Download,
-  ExternalLink,
   FolderCog,
   FolderOpen,
   Keyboard,
@@ -29,6 +29,7 @@ import {
   RefreshCw,
   Rocket,
   Save,
+  Send,
   Server,
   Settings,
   ShieldCheck,
@@ -356,8 +357,13 @@ export default function App() {
   const [apkStatusText, setApkStatusText] = useState<string | null>(null);
   const [viewingPkg, setViewingPkg] = useState<string | null>(null);
   const [viewerTap, setViewerTap] = useState<{ x: number; y: number } | null>(null);
-  const [viewerTextOpen, setViewerTextOpen] = useState(false);
+  const [viewerLastTapNorm, setViewerLastTapNorm] = useState<{ x: number; y: number } | null>(null);
+  const [viewerTextOpen, setViewerTextOpen] = useState(true);
   const [viewerText, setViewerText] = useState('');
+  const [viewerSendStatus, setViewerSendStatus] = useState<string | null>(null);
+  const [viewerLastSentText, setViewerLastSentText] = useState<string | null>(null);
+  const [viewerPendingAutoPaste, setViewerPendingAutoPaste] = useState<string | null>(null);
+  const [viewerSyncAll, setViewerSyncAll] = useState(false);
 
   const vdResolutionOptions = [
     { key: 'match_tile', label: 'เท่าเรียงจอ', hint: 'พอดีช่อง' },
@@ -884,15 +890,48 @@ export default function App() {
                 const displayId = useVirtualDisplays ? 59 + idx : null;
                 const meta = STATUS_META[activeClone.status];
                 const isRunning = activeClone.status !== 'DISCONNECTED';
+                const activeVirtualCount = useVirtualDisplays ? clones.length : 0;
+                const canSyncAll = useVirtualDisplays && activeVirtualCount > 1;
+                const targetCount = viewerSyncAll && canSyncAll ? activeVirtualCount : 1;
+
+                const closeViewer = () => {
+                  setViewingPkg(null);
+                  setViewerTextOpen(true);
+                  setViewerTap(null);
+                  setViewerLastTapNorm(null);
+                  setViewerSendStatus(null);
+                  setViewerPendingAutoPaste(null);
+                  setViewerSyncAll(false);
+                  setViewerText('');
+                };
+
+                const sendViewerPayload = (raw: string, singleSuccessMsg: string) => {
+                  const cleaned = raw.replace(/\n/g, ' ').replace(/\r/g, '').trim();
+                  if (!cleaned) return;
+                  setViewerLastSentText(cleaned);
+                  setViewerPendingAutoPaste(null);
+                  setViewerText('');
+                  const msg =
+                    targetCount > 1
+                      ? `วางและส่งแล้ว ${targetCount}/${targetCount} จอ`
+                      : singleSuccessMsg;
+                  setViewerSendStatus(msg);
+                  window.setTimeout(() => {
+                    setViewerSendStatus((cur) => (cur === msg ? null : cur));
+                  }, 2400);
+                  showToast(
+                    targetCount > 1
+                      ? `ส่งข้อความ "${cleaned}" พร้อมกัน ${targetCount} จอ`
+                      : displayId !== null
+                        ? `ส่งข้อความ "${cleaned}" ไปที่ D${displayId}`
+                        : 'พรีวิว: ต้องเปิด Virtual: ON ก่อนส่งข้อความ'
+                  );
+                };
 
                 return (
                   <div
                     className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-3"
-                    onClick={() => {
-                      setViewingPkg(null);
-                      setViewerTextOpen(false);
-                      setViewerTap(null);
-                    }}
+                    onClick={closeViewer}
                   >
                     <div
                       className="w-full max-w-[440px] rounded-[18px] bg-[#1E130E] border border-[#C68B59]/40 overflow-hidden shadow-2xl"
@@ -900,34 +939,68 @@ export default function App() {
                     >
                       {/* Top Header */}
                       <div className="px-3.5 py-2.5 bg-[#2A1912] border-b border-[#C68B59]/25 flex items-center justify-between gap-2">
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="text-[13px] font-bold text-[#FFF8E7] truncate">
                               {activeClone.displayLabel}
                             </span>
                             <span
-                              className="px-1.5 py-0.5 rounded-full text-[9px] font-mono font-bold shrink-0"
-                              style={{ color: meta.color, backgroundColor: meta.bg }}
+                              className="px-1.5 py-0.5 rounded-[6px] text-[9px] font-mono font-bold shrink-0 border"
+                              style={{
+                                color: useVirtualDisplays && displayId !== null ? '#4ADE80' : meta.color,
+                                backgroundColor:
+                                  useVirtualDisplays && displayId !== null ? '#173624' : meta.bg,
+                                borderColor:
+                                  useVirtualDisplays && displayId !== null
+                                    ? 'rgba(74, 222, 128, 0.45)'
+                                    : 'rgba(198, 139, 89, 0.35)',
+                              }}
                             >
-                              {displayId !== null ? `D${displayId}` : `S${idx + 1}`}
+                              {displayId !== null ? `LIVE D${displayId}` : 'พรีวิวจอลอย'}
                             </span>
                           </div>
                           <div className="text-[10px] font-mono text-[#A68974] truncate">
                             {activeClone.packageName}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setViewingPkg(null);
-                            setViewerTextOpen(false);
-                            setViewerTap(null);
-                          }}
-                          className="w-8 h-8 rounded-full bg-[#362017] text-[#FFF8E7] flex items-center justify-center shrink-0 cursor-pointer hover:bg-[#4A2B1F]"
-                          aria-label="ปิดหน้าต่าง"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {canSyncAll && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setViewerSyncAll((prev) => {
+                                  const next = !prev;
+                                  setViewerSendStatus(
+                                    next ? `เปิดซิงก์ ${activeVirtualCount} จอ` : 'ปิดซิงก์ (คุมจอเดียว)'
+                                  );
+                                  showToast(
+                                    next
+                                      ? `เปิดซิงก์การกดและคีย์บอร์ด ${activeVirtualCount} จอ`
+                                      : 'ปิดซิงก์ (คุมเฉพาะจอนี้)'
+                                  );
+                                  return next;
+                                });
+                              }}
+                              className={`h-8 px-2.5 rounded-full text-[11px] font-bold flex items-center gap-1 border cursor-pointer transition ${
+                                viewerSyncAll
+                                  ? 'bg-[#E09145]/25 text-[#E09145] border-[#E09145]/75'
+                                  : 'bg-[#362017] text-[#D7C0AE] border-[#C68B59]/40 hover:bg-[#44281D]'
+                              }`}
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>{viewerSyncAll ? `ซิงก์ ${activeVirtualCount} จอ` : 'ซิงก์'}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={closeViewer}
+                            className="h-8 px-2.5 rounded-full bg-[#3A1616] text-[#F87171] border border-[#F87171]/50 text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer hover:brightness-110"
+                            aria-label="ปิดหน้าต่าง"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>ปิด</span>
+                          </button>
+                        </div>
                       </div>
 
                       {/* Interactive Virtual Surface */}
@@ -940,6 +1013,7 @@ export default function App() {
                             const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                             const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
                             setViewerTap({ x: nx, y: ny });
+                            setViewerLastTapNorm({ x: nx, y: ny });
                             if (useVirtualDisplays && displayId !== null) {
                               const [vw, vh] =
                                 vdResolution === '480x270'
@@ -949,9 +1023,30 @@ export default function App() {
                                     : vdResolution === 'match_tile'
                                       ? [420, 270]
                                       : [640, 360];
-                              showToast(
-                                `ส่งทัชไปยัง D${displayId} (${Math.round(nx * vw)}, ${Math.round(ny * vh)})`
-                              );
+                              if (viewerPendingAutoPaste) {
+                                const payload = viewerPendingAutoPaste;
+                                setViewerPendingAutoPaste(null);
+                                const status =
+                                  targetCount > 1
+                                    ? `วางออโต้แล้ว ${targetCount}/${targetCount} จอ`
+                                    : 'วางออโต้เข้าจุดที่จิ้มแล้ว';
+                                setViewerSendStatus(status);
+                                window.setTimeout(() => {
+                                  setViewerSendStatus((cur) => (cur === status ? null : cur));
+                                }, 2400);
+                                showToast(
+                                  targetCount > 1
+                                    ? `วางออโต้ "${payload}" พร้อมกัน ${targetCount} จอ`
+                                    : `วางออโต้ "${payload}" ที่ D${displayId} (${Math.round(nx * vw)}, ${Math.round(ny * vh)})`
+                                );
+                              } else {
+                                setViewerSendStatus(null);
+                                showToast(
+                                  targetCount > 1
+                                    ? `ส่งทัชพร้อมกัน ${targetCount} จอ (${Math.round(nx * vw)}, ${Math.round(ny * vh)})`
+                                    : `ส่งทัชไปยัง D${displayId} (${Math.round(nx * vw)}, ${Math.round(ny * vh)})`
+                                );
+                              }
                             } else {
                               showToast('เปิดโหมด Virtual: ON เพื่อส่งทัชตรงเข้าจอเสมือน');
                             }
@@ -972,85 +1067,159 @@ export default function App() {
                                 ? 'พรีวิวจอ (โหมดหน้าต่างลอย)'
                                 : 'หน้าจอนี้หยุดทำงานอยู่'}
                           </div>
-                          <div className="text-[10px] font-mono text-[#D7C0AE]">
+                          <div className="text-[10px] font-mono text-[#D7C0AE] text-center px-4">
                             {useVirtualDisplays && isRunning
-                              ? `แตะที่ใดก็ได้เพื่อส่งพิกัดทัช • ${activeVdLabel}`
+                              ? viewerPendingAutoPaste
+                                ? 'แตะช่องในจอเพื่อวางออโต้ 1 ที'
+                                : `แตะที่ใดก็ได้เพื่อปักจุดวาง/ส่งทัช • ${activeVdLabel}`
                               : 'กด Start / Rejoin หรือเปิด Virtual: ON เพื่อทดลองแตะ'}
                           </div>
                           {viewerTap && (
                             <span
-                              className="pointer-events-none absolute w-8 h-8 -ml-4 -mt-4 rounded-full border-2 border-[#E09145] bg-[#E09145]/25 animate-ping"
+                              className="pointer-events-none absolute w-7 h-7 -ml-3.5 -mt-3.5 rounded-full border-2 border-[#E09145] bg-[#E09145]/25"
                               style={{ left: `${viewerTap.x * 100}%`, top: `${viewerTap.y * 100}%` }}
                             />
                           )}
                         </div>
                       </div>
 
-                      {/* Optional Quick Text Input Bar */}
-                      {viewerTextOpen && (
+                      {/* Single-shot Auto-Paste Retry Banner */}
+                      {viewerTextOpen &&
+                        useVirtualDisplays &&
+                        (viewerPendingAutoPaste !== null || viewerLastSentText !== null) && (
+                          <div className="px-3 pb-1.5 bg-[#160D09]">
+                            {viewerPendingAutoPaste !== null ? (
+                              <div className="px-2.5 py-1.5 rounded-[10px] bg-[#E09145]/20 border border-[#E09145]/70 flex items-center justify-between gap-2">
+                                <span className="text-[10.5px] font-semibold text-[#E09145] truncate">
+                                  รอจิ้ม 1 ที: แตะช่องในจอโคลนเพื่อวางออโต้
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setViewerPendingAutoPaste(null);
+                                    setViewerSendStatus(null);
+                                  }}
+                                  className="text-[10.5px] font-bold text-[#F87171] shrink-0 cursor-pointer"
+                                >
+                                  ยกเลิก
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!viewerLastSentText) return;
+                                  setViewerPendingAutoPaste(viewerLastSentText);
+                                  setViewerSendStatus('แตะช่องในจอโคลนเพื่อวาง 1 ที');
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-[10px] bg-[#2D1C15] border border-[#C68B59]/35 text-left text-[10.5px] font-semibold text-[#D7C0AE] truncate cursor-pointer hover:bg-[#3A241B]"
+                              >
+                                ยังไม่เข้า? แตะตรงนี้เพื่อรอจิ้มแล้ววางออโต้ 1 ที
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                      {/* Quick Text Input Bar (1-Tap Paste & Send) */}
+                      {viewerTextOpen && useVirtualDisplays && (
                         <div className="px-3 pb-2.5 bg-[#160D09] flex items-center gap-1.5">
                           <input
                             type="text"
                             value={viewerText}
                             onChange={(e) => setViewerText(e.target.value)}
-                            placeholder="พิมพ์ข้อความส่งเข้าจอ..."
-                            className="flex-1 h-[34px] px-2.5 rounded-[9px] bg-[#241610] border border-[#C68B59]/35 text-[12px] text-[#FFF8E7] placeholder:text-[#8E7360] outline-none focus:border-[#E09145]"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && viewerText.trim()) {
+                                sendViewerPayload(viewerText, 'ส่งเข้าจุดที่จิ้มแล้ว');
+                              }
+                            }}
+                            placeholder={
+                              viewerSendStatus ??
+                              (viewerLastTapNorm
+                                ? 'กดวางส่งทันที หรือแตะพิมพ์ → ส่ง'
+                                : 'จิ้มจุดในจอ แล้วกดวาง หรือพิมพ์')
+                            }
+                            className={`flex-1 h-[38px] px-2.5 rounded-[12px] bg-[#241610] border border-[#C68B59]/35 text-[11.5px] text-[#FFF8E7] outline-none focus:border-[#E09145] ${
+                              viewerSendStatus?.startsWith('ส่งไม่') ||
+                              viewerSendStatus === 'คลิปบอร์ดว่าง'
+                                ? 'placeholder:text-[#F87171]'
+                                : viewerSendStatus
+                                  ? 'placeholder:text-[#4ADE80]'
+                                  : 'placeholder:text-[#8E7360]'
+                            }`}
                           />
                           <button
                             type="button"
-                            onClick={() => {
-                              const trimmed = viewerText.trim();
-                              if (!trimmed) return;
-                              showToast(
-                                displayId !== null
-                                  ? `ส่งข้อความ "${trimmed}" ไปที่ D${displayId}`
-                                  : `พรีวิว: ต้องเปิด Virtual: ON ก่อนส่งข้อความ`
-                              );
-                              setViewerText('');
-                              setViewerTextOpen(false);
+                            onClick={async () => {
+                              let clip = '';
+                              try {
+                                clip = await navigator.clipboard.readText();
+                              } catch {
+                                clip = '';
+                              }
+                              const cleaned = clip.replace(/\n/g, ' ').replace(/\r/g, '').trim();
+                              if (!cleaned) {
+                                setViewerSendStatus('คลิปบอร์ดว่าง');
+                                showToast('ไม่พบข้อความในคลิปบอร์ด (หรือเบราว์เซอร์จำกัดสิทธิ์)');
+                                return;
+                              }
+                              if (viewerLastTapNorm) {
+                                sendViewerPayload(cleaned, 'วางและส่งแล้ว');
+                              } else {
+                                setViewerLastSentText(cleaned);
+                                setViewerPendingAutoPaste(cleaned);
+                                setViewerText('');
+                                setViewerSendStatus('แตะช่องในจอโคลนเพื่อวาง 1 ที');
+                                showToast('เตรียมข้อความแล้ว แตะช่องในจอเพื่อวางออโต้ 1 ที');
+                              }
                             }}
-                            className="h-[34px] px-3 rounded-[9px] bg-[#B86B28] text-[#160D09] text-[11px] font-bold cursor-pointer hover:brightness-110"
+                            title="วางและส่งข้อความที่คัดลอก"
+                            aria-label="วางและส่งข้อความที่คัดลอก"
+                            className="w-[38px] h-[38px] rounded-full bg-[#362017] text-[#E09145] border border-[#C68B59]/35 flex items-center justify-center shrink-0 cursor-pointer hover:bg-[#44281D]"
                           >
-                            ส่ง
+                            <ClipboardPaste className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => sendViewerPayload(viewerText, 'ส่งเข้าจุดที่จิ้มแล้ว')}
+                            title="ส่งเข้าจุดที่จิ้ม"
+                            aria-label="ส่งเข้าจุดที่จิ้ม"
+                            className="w-[38px] h-[38px] rounded-full bg-[#B86B28] text-[#160D09] flex items-center justify-center shrink-0 cursor-pointer hover:brightness-110"
+                          >
+                            <Send className="w-4 h-4" />
                           </button>
                         </div>
                       )}
 
                       {/* Action Controls */}
                       <div className="p-3 pt-2 bg-[#241610] border-t border-[#C68B59]/25 space-y-2">
-                        <div className="grid grid-cols-3 gap-1.5">
+                        <div className="grid grid-cols-2 gap-1.5">
                           <button
                             type="button"
                             onClick={() =>
                               showToast(
-                                displayId !== null
-                                  ? `ส่งปุ่ม Back ไปที่ D${displayId}`
-                                  : 'เปิด Virtual: ON เพื่อส่งปุ่ม Back'
+                                targetCount > 1
+                                  ? `ส่งปุ่ม Back พร้อมกัน ${targetCount} จอ`
+                                  : displayId !== null
+                                    ? `ส่งปุ่ม Back ไปที่ D${displayId}`
+                                    : 'เปิด Virtual: ON เพื่อส่งปุ่ม Back'
                               )
                             }
                             className="h-[34px] rounded-[9px] bg-[#362017] text-[#FFF8E7] border border-[#C68B59]/35 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer hover:bg-[#44281D]"
                           >
                             <ArrowLeft className="w-3.5 h-3.5" />
-                            Back
+                            Back จอ
                           </button>
                           <button
                             type="button"
                             onClick={() => setViewerTextOpen((v) => !v)}
-                            className="h-[34px] rounded-[9px] bg-[#362017] text-[#FFF8E7] border border-[#C68B59]/35 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer hover:bg-[#44281D]"
+                            className={`h-[34px] rounded-[9px] border text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                              viewerTextOpen
+                                ? 'bg-[#E09145]/25 text-[#E09145] border-[#E09145]/50'
+                                : 'bg-[#362017] text-[#E09145] border-[#C68B59]/35 hover:bg-[#44281D]'
+                            }`}
                           >
                             <Keyboard className="w-3.5 h-3.5" />
                             พิมพ์
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              showToast(`ดึง ${activeClone.displayLabel} ขึ้นมาจอหลักแล้ว (display 0)`);
-                              setViewingPkg(null);
-                            }}
-                            className="h-[34px] rounded-[9px] bg-[#362017] text-[#E09145] border border-[#E09145]/45 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer hover:bg-[#44281D]"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                            ขึ้นจอหลัก
                           </button>
                         </div>
                         <div className="grid grid-cols-2 gap-1.5">
@@ -1063,7 +1232,7 @@ export default function App() {
                             }
                             className={`h-[34px] rounded-[9px] text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer border ${
                               isRunning
-                                ? 'bg-[#362017] text-[#FFF8E7] border-[#C68B59]/40'
+                                ? 'bg-[#3A1616] text-[#F87171] border-[#F87171]/45'
                                 : 'bg-[#173624] text-[#4ADE80] border-[#4ADE80]/45'
                             }`}
                           >

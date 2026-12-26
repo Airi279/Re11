@@ -43,9 +43,9 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Monitor
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -108,9 +108,13 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WaffleBorder
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -119,6 +123,7 @@ fun VirtualScreenViewerDialog(
     account: CloneAccount,
     displayTitle: String,
     virtualDisplayId: Int?,
+    allVirtualDisplayPackages: List<String> = emptyList(),
     fallbackThumbnail: Bitmap?,
     metrics: CloneResourceMetrics?,
     onFetchFrame: suspend (String) -> Bitmap?,
@@ -138,9 +143,15 @@ fun VirtualScreenViewerDialog(
     var showTextBar by remember(account.packageName) { mutableStateOf(true) }
     var textInput by remember(account.packageName) { mutableStateOf("") }
     var sendStatus by remember(account.packageName) { mutableStateOf<String?>(null) }
+    var lastSentText by remember(account.packageName) { mutableStateOf<String?>(null) }
+    var pendingAutoPasteText by remember(account.packageName) { mutableStateOf<String?>(null) }
     var isTextFieldFocused by remember(account.packageName) { mutableStateOf(false) }
     var cloneTapSeq by remember(account.packageName) { mutableStateOf(0) }
     var pendingFocusKeyboard by remember { mutableStateOf(false) }
+    val activeSyncTargets = remember(account.packageName, allVirtualDisplayPackages) {
+        (listOf(account.packageName) + allVirtualDisplayPackages).distinct()
+    }
+    var syncAllEnabled by remember(account.packageName) { mutableStateOf(false) }
     val textFocusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -168,6 +179,10 @@ fun VirtualScreenViewerDialog(
     val rippleHalfPx = with(density) { 11.dp.toPx() }
 
     val isVirtualActive = virtualDisplayId != null && virtualDisplayId > 0
+    val canSyncAll = isVirtualActive && activeSyncTargets.size > 1
+    val effectiveTargets: () -> List<String> = {
+        if (syncAllEnabled && canSyncAll) activeSyncTargets else listOf(account.packageName)
+    }
 
     // Tell background service ticker to pause polling this package while viewer is open
     DisposableEffect(account.packageName, isVirtualActive) {
@@ -350,6 +365,47 @@ fun VirtualScreenViewerDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    if (canSyncAll) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (syncAllEnabled) CaramelLight.copy(alpha = 0.24f) else SurfaceSlateHigh,
+                            border = BorderStroke(
+                                1.dp,
+                                if (syncAllEnabled) CaramelLight.copy(alpha = 0.75f)
+                                else WaffleBorder.copy(alpha = 0.4f)
+                            ),
+                            modifier = Modifier
+                                .height(44.dp)
+                                .clickable {
+                                    syncAllEnabled = !syncAllEnabled
+                                    sendStatus = if (syncAllEnabled) {
+                                        "เปิดซิงก์ ${activeSyncTargets.size} จอ"
+                                    } else {
+                                        "ปิดซิงก์ (คุมจอเดียว)"
+                                    }
+                                }
+                                .testTag("viewer_sync_all_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Sync,
+                                    contentDescription = "ซิงก์ทุกจอ",
+                                    tint = if (syncAllEnabled) CaramelLight else TextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = if (syncAllEnabled) "ซิงก์ ${activeSyncTargets.size} จอ" else "ซิงก์",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (syncAllEnabled) CaramelLight else TextSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = CrimsonContainer,
@@ -422,17 +478,46 @@ fun VirtualScreenViewerDialog(
                                     lastTapOffset = offset
                                     lastTapNormalized = coords
                                     cloneTapSeq++
-                                    sendStatus = null
+                                    val autoPaste = pendingAutoPasteText
+                                    if (autoPaste != null) {
+                                        // Consume immediately so a second tap never double-pastes
+                                        pendingAutoPasteText = null
+                                        sendStatus = "กำลังวางเข้าจุดที่จิ้ม..."
+                                    } else {
+                                        sendStatus = null
+                                    }
+                                    val targets = effectiveTargets()
                                     val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
                                     val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                     touchChannel.trySend {
-                                        VirtualDisplayManager.sendTap(
-                                            account.packageName,
-                                            coords.first,
-                                            coords.second,
-                                            tw,
-                                            th
-                                        )
+                                        coroutineScope {
+                                            targets.map { targetPkg ->
+                                                async {
+                                                    VirtualDisplayManager.sendTap(
+                                                        targetPkg,
+                                                        coords.first,
+                                                        coords.second,
+                                                        tw,
+                                                        th
+                                                    )
+                                                }
+                                            }.awaitAll()
+                                        }
+                                        if (autoPaste != null) {
+                                            delay(220L)
+                                            val okCount = coroutineScope {
+                                                targets.map { targetPkg ->
+                                                    async {
+                                                        VirtualDisplayManager.sendText(targetPkg, autoPaste)
+                                                    }
+                                                }.awaitAll().count { it }
+                                            }
+                                            sendStatus = if (targets.size > 1) {
+                                                if (okCount > 0) "วางออโต้แล้ว $okCount/${targets.size} จอ" else "ส่งไม่สำเร็จ กดรอวางใหม่ได้"
+                                            } else {
+                                                if (okCount > 0) "วางออโต้เข้าจุดที่จิ้มแล้ว" else "ส่งไม่สำเร็จ กดรอวางใหม่ได้"
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -441,6 +526,7 @@ fun VirtualScreenViewerDialog(
                                 var downTime = 0L
                                 var lastMoveMs = 0L
                                 var lastCoords = 0f to 0f
+                                var activeDragTargets: List<String> = emptyList()
                                 detectDragGestures(
                                     onDragStart = { start ->
                                         val coords = mapToNormalized(start) ?: return@detectDragGestures
@@ -448,19 +534,27 @@ fun VirtualScreenViewerDialog(
                                         lastMoveMs = downTime
                                         lastCoords = coords
                                         lastTapOffset = start
+                                        activeDragTargets = effectiveTargets()
+                                        val targets = activeDragTargets
                                         val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
                                         val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                         val dt = downTime
                                         touchChannel.trySend {
-                                            VirtualDisplayManager.sendTouch(
-                                                account.packageName,
-                                                MotionEvent.ACTION_DOWN,
-                                                coords.first,
-                                                coords.second,
-                                                dt,
-                                                tw,
-                                                th
-                                            )
+                                            coroutineScope {
+                                                targets.forEach { targetPkg ->
+                                                    launch {
+                                                        VirtualDisplayManager.sendTouch(
+                                                            targetPkg,
+                                                            MotionEvent.ACTION_DOWN,
+                                                            coords.first,
+                                                            coords.second,
+                                                            dt,
+                                                            tw,
+                                                            th
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     },
                                     onDrag = { change, _ ->
@@ -470,54 +564,77 @@ fun VirtualScreenViewerDialog(
                                         val now = SystemClock.uptimeMillis()
                                         if (now - lastMoveMs >= 40L) {
                                             lastMoveMs = now
+                                            val targets = activeDragTargets.ifEmpty { effectiveTargets() }
                                             val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
                                             val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                             val dt = downTime
                                             touchChannel.trySend {
-                                                VirtualDisplayManager.sendTouch(
-                                                    account.packageName,
-                                                    MotionEvent.ACTION_MOVE,
-                                                    coords.first,
-                                                    coords.second,
-                                                    dt,
-                                                    tw,
-                                                    th
-                                                )
+                                                coroutineScope {
+                                                    targets.forEach { targetPkg ->
+                                                        launch {
+                                                            VirtualDisplayManager.sendTouch(
+                                                                targetPkg,
+                                                                MotionEvent.ACTION_MOVE,
+                                                                coords.first,
+                                                                coords.second,
+                                                                dt,
+                                                                tw,
+                                                                th
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     },
                                     onDragEnd = {
+                                        val targets = activeDragTargets.ifEmpty { effectiveTargets() }
+                                        activeDragTargets = emptyList()
                                         val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
                                         val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                         val dt = downTime
                                         val endCoords = lastCoords
                                         touchChannel.trySend {
-                                            VirtualDisplayManager.sendTouch(
-                                                account.packageName,
-                                                MotionEvent.ACTION_UP,
-                                                endCoords.first,
-                                                endCoords.second,
-                                                dt,
-                                                tw,
-                                                th
-                                            )
+                                            coroutineScope {
+                                                targets.forEach { targetPkg ->
+                                                    launch {
+                                                        VirtualDisplayManager.sendTouch(
+                                                            targetPkg,
+                                                            MotionEvent.ACTION_UP,
+                                                            endCoords.first,
+                                                            endCoords.second,
+                                                            dt,
+                                                            tw,
+                                                            th
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     },
                                     onDragCancel = {
+                                        val targets = activeDragTargets.ifEmpty { effectiveTargets() }
+                                        activeDragTargets = emptyList()
                                         val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
                                         val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                         val dt = downTime
                                         val endCoords = lastCoords
                                         touchChannel.trySend {
-                                            VirtualDisplayManager.sendTouch(
-                                                account.packageName,
-                                                MotionEvent.ACTION_CANCEL,
-                                                endCoords.first,
-                                                endCoords.second,
-                                                dt,
-                                                tw,
-                                                th
-                                            )
+                                            coroutineScope {
+                                                targets.forEach { targetPkg ->
+                                                    launch {
+                                                        VirtualDisplayManager.sendTouch(
+                                                            targetPkg,
+                                                            MotionEvent.ACTION_CANCEL,
+                                                            endCoords.first,
+                                                            endCoords.second,
+                                                            dt,
+                                                            tw,
+                                                            th
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 )
@@ -577,37 +694,126 @@ fun VirtualScreenViewerDialog(
                     }
                 }
 
-                val sendTextToTappedSpot: () -> Unit = {
-                    val clean = textInput.trim()
+                val sendTextPayload: (String, String) -> Unit = { raw, successMsg ->
+                    val clean = raw.replace("\n", " ").replace("\r", "").trim()
                     if (clean.isNotEmpty()) {
+                        lastSentText = clean
+                        pendingAutoPasteText = null
                         val targetCoords = lastTapNormalized
                         val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
                         val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                         keyboardController?.hide()
                         focusManager.clearFocus()
                         textInput = ""
+                        val targets = effectiveTargets()
                         if (targetCoords != null) {
-                            // Re-tap exact chosen spot so the clone input box stays focused before typing
+                            // Re-tap exact chosen spot on all target displays so input boxes stay focused before pasting
                             touchChannel.trySend {
-                                VirtualDisplayManager.sendTap(
-                                    account.packageName,
-                                    targetCoords.first,
-                                    targetCoords.second,
-                                    tw,
-                                    th
-                                )
+                                coroutineScope {
+                                    targets.forEach { targetPkg ->
+                                        launch {
+                                            VirtualDisplayManager.sendTap(
+                                                targetPkg,
+                                                targetCoords.first,
+                                                targetCoords.second,
+                                                tw,
+                                                th
+                                            )
+                                        }
+                                    }
+                                }
                                 delay(220L)
-                                val ok = VirtualDisplayManager.sendText(account.packageName, clean)
-                                sendStatus = if (ok) "ส่งเข้าจุดที่จิ้มแล้ว" else "ส่งไม่สำเร็จ ลองจิ้มจุดเดิมอีกครั้ง"
+                                val okCount = coroutineScope {
+                                    targets.map { targetPkg ->
+                                        async {
+                                            VirtualDisplayManager.sendText(targetPkg, clean)
+                                        }
+                                    }.awaitAll().count { it }
+                                }
+                                sendStatus = if (targets.size > 1) {
+                                    if (okCount > 0) "วางและส่งแล้ว $okCount/${targets.size} จอ" else "ส่งไม่สำเร็จ ลองกดรอจิ้มวางใหม่"
+                                } else {
+                                    if (okCount > 0) successMsg else "ส่งไม่สำเร็จ ลองกดรอจิ้มวางใหม่"
+                                }
+                            }
+                        } else if (targets.size > 1) {
+                            touchChannel.trySend {
+                                val okCount = coroutineScope {
+                                    targets.map { targetPkg ->
+                                        async {
+                                            VirtualDisplayManager.sendText(targetPkg, clean)
+                                        }
+                                    }.awaitAll().count { it }
+                                }
+                                sendStatus = if (okCount > 0) "ส่งแล้ว $okCount/${targets.size} จอ" else "ส่งไม่สำเร็จ ลองกดรอจิ้มวางใหม่"
                             }
                         } else {
                             onSendText(clean)
-                            sendStatus = "ส่งข้อความแล้ว"
+                            sendStatus = successMsg
                         }
                     }
                 }
 
-                // Quick text input bar: tap clone spot -> tap input (device keyboard opens) -> paste/type -> send
+                val sendTextToTappedSpot: () -> Unit = {
+                    sendTextPayload(textInput, "ส่งเข้าจุดที่จิ้มแล้ว")
+                }
+
+                // Single-shot tap-to-auto-paste retry banner (prevents double-paste)
+                AnimatedVisibility(visible = showTextBar && isVirtualActive && (pendingAutoPasteText != null || lastSentText != null)) {
+                    val isArmed = pendingAutoPasteText != null
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isArmed) CaramelLight.copy(alpha = 0.2f) else SurfaceSlateHigh,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isArmed) CaramelLight.copy(alpha = 0.7f) else WaffleBorder.copy(alpha = 0.35f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isArmed) {
+                                lastSentText?.let { retry ->
+                                    pendingAutoPasteText = retry
+                                    sendStatus = "แตะช่องในจอโคลนเพื่อวาง 1 ที"
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (isArmed) {
+                                    "รอจิ้ม 1 ที: แตะช่องในจอโคลนเพื่อวางออโต้"
+                                } else {
+                                    "ยังไม่เข้า? แตะตรงนี้เพื่อรอจิ้มแล้ววางออโต้ 1 ที"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (isArmed) CaramelLight else TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isArmed) {
+                                Text(
+                                    text = "ยกเลิก",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = CrimsonError,
+                                    modifier = Modifier
+                                        .clickable {
+                                            pendingAutoPasteText = null
+                                            sendStatus = null
+                                        }
+                                        .padding(start = 10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Quick text input bar: tap clone spot -> 1-tap Paste (auto-sends) OR tap input (device keyboard) -> type -> send
                 AnimatedVisibility(visible = showTextBar && isVirtualActive) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -620,11 +826,11 @@ fun VirtualScreenViewerDialog(
                             placeholder = {
                                 Text(
                                     text = sendStatus ?: if (lastTapNormalized != null) {
-                                        "แตะช่องนี้เพื่อพิมพ์/วาง → กดส่ง"
+                                        "กดวางส่งทันที หรือแตะพิมพ์ → ส่ง"
                                     } else {
-                                        "จิ้มจุดในจอ แล้วแตะช่องนี้พิมพ์/วาง"
+                                        "จิ้มจุดในจอ แล้วกดวาง หรือพิมพ์"
                                     },
-                                    color = if (sendStatus?.startsWith("ส่งไม่") == true) CrimsonError
+                                    color = if (sendStatus?.startsWith("ส่งไม่") == true || sendStatus == "คลิปบอร์ดว่าง") CrimsonError
                                         else if (sendStatus != null) EmeraldPrimary
                                         else TextMuted,
                                     maxLines = 1,
@@ -662,8 +868,18 @@ fun VirtualScreenViewerDialog(
                                     } else {
                                         ""
                                     }
-                                    if (clipText.isNotBlank()) {
-                                        textInput = clipText.replace("\n", " ").replace("\r", "").trim()
+                                    val cleaned = clipText.replace("\n", " ").replace("\r", "").trim()
+                                    if (cleaned.isEmpty()) {
+                                        sendStatus = "คลิปบอร์ดว่าง"
+                                    } else if (lastTapNormalized != null) {
+                                        // 1-tap paste & send straight to the tapped clone spot
+                                        sendTextPayload(cleaned, "วางและส่งแล้ว")
+                                    } else {
+                                        // Arm single-shot auto-paste on the next tap inside the clone screen
+                                        lastSentText = cleaned
+                                        pendingAutoPasteText = cleaned
+                                        textInput = ""
+                                        sendStatus = "แตะช่องในจอโคลนเพื่อวาง 1 ที"
                                     }
                                 }
                                 .testTag("viewer_paste_button")
@@ -671,7 +887,7 @@ fun VirtualScreenViewerDialog(
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentPaste,
-                                    contentDescription = "วางข้อความที่คัดลอก",
+                                    contentDescription = "วางและส่งข้อความที่คัดลอก",
                                     tint = CaramelLight,
                                     modifier = Modifier.size(20.dp)
                                 )
@@ -711,7 +927,22 @@ fun VirtualScreenViewerDialog(
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
                             bg = SurfaceSlateHigh,
                             fg = TextPrimary,
-                            onClick = { onSendKey(KeyEvent.KEYCODE_BACK) },
+                            onClick = {
+                                val targets = effectiveTargets()
+                                if (targets.size > 1) {
+                                    touchChannel.trySend {
+                                        coroutineScope {
+                                            targets.forEach { targetPkg ->
+                                                launch {
+                                                    VirtualDisplayManager.sendKey(targetPkg, KeyEvent.KEYCODE_BACK)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    onSendKey(KeyEvent.KEYCODE_BACK)
+                                }
+                            },
                             modifier = Modifier
                                 .weight(1.05f)
                                 .testTag("viewer_display_back_key")
@@ -734,17 +965,6 @@ fun VirtualScreenViewerDialog(
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    ViewerActionPill(
-                        label = "ขึ้นจอหลัก",
-                        icon = Icons.Rounded.OpenInNew,
-                        bg = SurfaceSlateHigh,
-                        fg = TextPrimary,
-                        onClick = {
-                            onBringToMainScreen()
-                            onDismiss()
-                        },
-                        modifier = Modifier.weight(1.2f)
-                    )
                     ViewerActionPill(
                         label = "Stop",
                         icon = Icons.Rounded.Stop,
