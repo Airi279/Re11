@@ -30,6 +30,7 @@ object VirtualDisplayManager {
     private const val EXPECTED_PROTO = RootVirtualDisplayDaemon.PROTOCOL_VERSION
 
     private val daemonMutex = Mutex()
+    private val imeHideInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile
     var activeViewerPackage: String? = null
@@ -438,6 +439,44 @@ object VirtualDisplayManager {
         val key = sanitizeKey(packageName)
         val reply = sendLine("FULLSCREEN $key $taskId")
         reply == "OK" || reply == "FALLBACK"
+    }
+
+    /**
+     * Suppresses soft keyboard popups caused by clone input fields on Virtual Displays:
+     * - Re-applies WM IME hide policy on Android 11+ via daemon HIDE_IME when [reapplyPolicy] is true.
+     * - On Android 10 (where setDisplayImePolicy does not exist), checks `dumpsys input_method`
+     *   and stops the visible IME package only while it is actively shown, without sending
+     *   KEYCODE_BACK (so popups inside the clone remain open and the cursor stays focused).
+     */
+    suspend fun hideImeIfShown(
+        excludePackage: String? = null,
+        reapplyPolicy: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!imeHideInFlight.compareAndSet(false, true)) return@withContext false
+        try {
+            if (reapplyPolicy) {
+                runCatching { sendLine("HIDE_IME", connectTimeoutMs = 1000, readTimeoutMs = 1500) }
+            }
+            val safeExclude = excludePackage?.takeIf { it.matches(Regex("^[A-Za-z0-9._]+$")) }
+            val cmd = buildString {
+                append("IM=\$(dumpsys input_method 2>/dev/null); ")
+                append("if echo \"\$IM\" | grep -qE 'mInputShown=true|mIsInputViewShown=true'; then ")
+                append("DEF=\$(settings get secure default_input_method 2>/dev/null | cut -d/ -f1 | tr -d ' \\r\\n'); ")
+                append("case \"\$DEF\" in ''|android|com.android.systemui")
+                if (!safeExclude.isNullOrBlank()) {
+                    append('|').append(safeExclude)
+                }
+                append(") echo SKIP ;; ")
+                append("*) am force-stop \"\$DEF\" >/dev/null 2>&1 && echo KILLED || echo FAIL ;; ")
+                append("esac; else echo HIDDEN; fi")
+            }
+            val res = RootHelper.runSuCommand(cmd, timeoutSec = 3L)
+            res.output.contains("KILLED")
+        } catch (_: Throwable) {
+            false
+        } finally {
+            imeHideInFlight.set(false)
+        }
     }
 
     private fun sendLine(

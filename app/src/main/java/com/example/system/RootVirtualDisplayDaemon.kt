@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v16"
+    const val PROTOCOL_VERSION = "v17"
     private const val SYSTEM_UID = 1000
     private const val SHELL_UID = 2000
     private val uidLock = Any()
@@ -487,6 +487,13 @@ object RootVirtualDisplayDaemon {
                     configureDisplayNoDecorsFullscreen(session.displayId)
                     val taskOk = if (taskId > 0) forceTaskFullscreenViaBinder(taskId) else true
                     writeLine(output, if (taskOk) "OK" else "FALLBACK")
+                }
+
+                "HIDE_IME" -> {
+                    sessions.values.forEach { session ->
+                        configureDisplayNoDecorsFullscreen(session.displayId)
+                    }
+                    writeLine(output, "OK")
                 }
 
                 "SHUTDOWN" -> {

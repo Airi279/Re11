@@ -400,6 +400,7 @@ export default function App() {
   const [viewerLastSentText, setViewerLastSentText] = useState<string | null>(null);
   const [viewerPendingAutoPaste, setViewerPendingAutoPaste] = useState<string | null>(null);
   const [viewerSyncAll, setViewerSyncAll] = useState(false);
+  const [viewerHideKeyboard, setViewerHideKeyboard] = useState(true);
 
   const vdResolutionOptions = [
     { key: 'match_tile', label: 'เท่าเรียงจอ', hint: 'พอดีช่อง' },
@@ -1028,6 +1029,33 @@ export default function App() {
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {displayId !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setViewerHideKeyboard((prev) => {
+                                  const next = !prev;
+                                  setViewerSendStatus(
+                                    next ? 'เปิดซ่อนคีย์บอร์ดจอโคลนแล้ว' : 'ปิดการซ่อนคีย์บอร์ดชั่วคราว'
+                                  );
+                                  showToast(
+                                    next
+                                      ? 'เปิดโหมดซ่อนคีย์บอร์ดเมื่อแตะจอโคลนแล้ว'
+                                      : 'อนุญาตให้คีย์บอร์ดเด้งได้ตามปกติ'
+                                  );
+                                  return next;
+                                });
+                              }}
+                              className={`h-8 px-2.5 rounded-full text-[11px] font-bold flex items-center gap-1 border cursor-pointer transition ${
+                                viewerHideKeyboard
+                                  ? 'bg-[#173624] text-[#4ADE80] border-[#4ADE80]/60'
+                                  : 'bg-[#362017] text-[#D7C0AE] border-[#C68B59]/40 hover:bg-[#44281D]'
+                              }`}
+                            >
+                              <Keyboard className="w-3.5 h-3.5" />
+                              <span>{viewerHideKeyboard ? 'ซ่อน KB' : 'เปิด KB'}</span>
+                            </button>
+                          )}
                           {canSyncAll && (
                             <button
                               type="button"

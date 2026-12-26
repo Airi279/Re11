@@ -146,6 +146,7 @@ fun VirtualScreenViewerDialog(
     var lastSentText by remember(account.packageName) { mutableStateOf<String?>(null) }
     var pendingAutoPasteText by remember(account.packageName) { mutableStateOf<String?>(null) }
     var isTextFieldFocused by remember(account.packageName) { mutableStateOf(false) }
+    var blockCloneKeyboard by remember(account.packageName) { mutableStateOf(true) }
     var cloneTapSeq by remember(account.packageName) { mutableStateOf(0) }
     var pendingFocusKeyboard by remember { mutableStateOf(false) }
     val activeSyncTargets = remember(account.packageName, allVirtualDisplayPackages) {
@@ -267,19 +268,42 @@ fun VirtualScreenViewerDialog(
             }
             win.setSoftInputMode(mode)
         }
-        // Best-effort auto-hide using the Dialog's own windowToken (helps Android 10 fallback IME)
-        LaunchedEffect(dialogView, cloneTapSeq) {
-            if (cloneTapSeq == 0) return@LaunchedEffect
-            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            delay(150L)
-            if (!isTextFieldFocused) {
-                keyboardController?.hide()
-                imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
+        // Re-apply WM IME hide policy once when viewer opens in Virtual Display mode
+        LaunchedEffect(account.packageName, isVirtualActive, blockCloneKeyboard) {
+            if (!isVirtualActive || !blockCloneKeyboard) return@LaunchedEffect
+            VirtualDisplayManager.hideImeIfShown(
+                excludePackage = context.packageName,
+                reapplyPolicy = true
+            )
+        }
+        // Guard while viewing/tapping clone (paused instantly when focusing Ice Cream's own text box)
+        LaunchedEffect(isVirtualActive, blockCloneKeyboard, isTextFieldFocused) {
+            if (!isVirtualActive || !blockCloneKeyboard || isTextFieldFocused) return@LaunchedEffect
+            while (isActive) {
+                delay(550L)
+                if (!isTextFieldFocused && blockCloneKeyboard) {
+                    VirtualDisplayManager.hideImeIfShown(
+                        excludePackage = context.packageName,
+                        reapplyPolicy = false
+                    )
+                }
             }
-            delay(220L)
-            if (!isTextFieldFocused) {
-                keyboardController?.hide()
-                imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
+        }
+        // Aggressive dismiss right after tapping inside the clone (catches Android 10 fallback keyboard)
+        LaunchedEffect(dialogView, cloneTapSeq, blockCloneKeyboard) {
+            if (cloneTapSeq == 0 || !blockCloneKeyboard) return@LaunchedEffect
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            val delays = longArrayOf(60L, 160L, 320L, 560L)
+            for (waitMs in delays) {
+                delay(waitMs)
+                if (!isTextFieldFocused && blockCloneKeyboard) {
+                    keyboardController?.hide()
+                    imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
+                    VirtualDisplayManager.hideImeIfShown(
+                        excludePackage = context.packageName,
+                        reapplyPolicy = waitMs == 60L
+                    )
+                }
             }
         }
         BackHandler(enabled = true, onBack = onDismiss)
@@ -364,6 +388,47 @@ fun VirtualScreenViewerDialog(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    if (isVirtualActive) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (blockCloneKeyboard) EmeraldContainer else SurfaceSlateHigh,
+                            border = BorderStroke(
+                                1.dp,
+                                if (blockCloneKeyboard) EmeraldPrimary.copy(alpha = 0.6f)
+                                else WaffleBorder.copy(alpha = 0.4f)
+                            ),
+                            modifier = Modifier
+                                .height(44.dp)
+                                .clickable {
+                                    blockCloneKeyboard = !blockCloneKeyboard
+                                    sendStatus = if (blockCloneKeyboard) {
+                                        "เปิดซ่อนคีย์บอร์ดจอโคลนแล้ว"
+                                    } else {
+                                        "ปิดการซ่อนคีย์บอร์ดชั่วคราว"
+                                    }
+                                }
+                                .testTag("viewer_hide_kb_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Keyboard,
+                                    contentDescription = "ซ่อนคีย์บอร์ดจอโคลน",
+                                    tint = if (blockCloneKeyboard) EmeraldPrimary else TextSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (blockCloneKeyboard) "ซ่อน KB" else "เปิด KB",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (blockCloneKeyboard) EmeraldPrimary else TextSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                     if (canSyncAll) {
                         Surface(
