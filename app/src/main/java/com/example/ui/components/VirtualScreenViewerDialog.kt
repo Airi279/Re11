@@ -1,14 +1,19 @@
 package com.example.ui.components
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -21,6 +26,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -28,10 +34,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.OpenInNew
@@ -55,16 +64,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -72,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.zIndex
 import com.example.data.CloneAccount
 import com.example.data.CloneResourceMetrics
@@ -116,8 +134,17 @@ fun VirtualScreenViewerDialog(
     var liveBitmap by remember(account.packageName) { mutableStateOf(fallbackThumbnail) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     var lastTapOffset by remember { mutableStateOf<Offset?>(null) }
-    var showTextBar by remember { mutableStateOf(false) }
-    var textInput by remember { mutableStateOf("") }
+    var lastTapNormalized by remember(account.packageName) { mutableStateOf<Pair<Float, Float>?>(null) }
+    var showTextBar by remember(account.packageName) { mutableStateOf(true) }
+    var textInput by remember(account.packageName) { mutableStateOf("") }
+    var sendStatus by remember(account.packageName) { mutableStateOf<String?>(null) }
+    var isTextFieldFocused by remember(account.packageName) { mutableStateOf(false) }
+    var cloneTapSeq by remember(account.packageName) { mutableStateOf(0) }
+    var pendingFocusKeyboard by remember { mutableStateOf(false) }
+    val textFocusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val context = LocalContext.current
     val touchChannel = remember(account.packageName) { Channel<suspend () -> Unit>(Channel.UNLIMITED) }
     LaunchedEffect(touchChannel) {
         for (op in touchChannel) {
@@ -126,6 +153,16 @@ fun VirtualScreenViewerDialog(
     }
     DisposableEffect(touchChannel) {
         onDispose { touchChannel.close() }
+    }
+    LaunchedEffect(showTextBar, pendingFocusKeyboard) {
+        if (showTextBar && pendingFocusKeyboard) {
+            delay(80L)
+            runCatching {
+                textFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
+            pendingFocusKeyboard = false
+        }
     }
     val density = LocalDensity.current
     val rippleHalfPx = with(density) { 11.dp.toPx() }
@@ -188,6 +225,13 @@ fun VirtualScreenViewerDialog(
         }
     }
 
+    LaunchedEffect(sendStatus) {
+        if (sendStatus != null) {
+            delay(2200L)
+            sendStatus = null
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -197,6 +241,32 @@ fun VirtualScreenViewerDialog(
             decorFitsSystemWindows = true
         )
     ) {
+        val dialogView = LocalView.current
+        LaunchedEffect(dialogView, isTextFieldFocused) {
+            val win = (dialogView.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
+            @Suppress("DEPRECATION")
+            val mode = if (isTextFieldFocused) {
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            } else {
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            }
+            win.setSoftInputMode(mode)
+        }
+        // Best-effort auto-hide using the Dialog's own windowToken (helps Android 10 fallback IME)
+        LaunchedEffect(dialogView, cloneTapSeq) {
+            if (cloneTapSeq == 0) return@LaunchedEffect
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            delay(150L)
+            if (!isTextFieldFocused) {
+                keyboardController?.hide()
+                imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
+            }
+            delay(220L)
+            if (!isTextFieldFocused) {
+                keyboardController?.hide()
+                imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
+            }
+        }
         BackHandler(enabled = true, onBack = onDismiss)
         Surface(
             modifier = Modifier
@@ -210,6 +280,7 @@ fun VirtualScreenViewerDialog(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .imePadding()
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -347,7 +418,11 @@ fun VirtualScreenViewerDialog(
                                 if (!isVirtualActive) return@pointerInput
                                 detectTapGestures { offset ->
                                     val coords = mapToNormalized(offset) ?: return@detectTapGestures
+                                    focusManager.clearFocus()
                                     lastTapOffset = offset
+                                    lastTapNormalized = coords
+                                    cloneTapSeq++
+                                    sendStatus = null
                                     val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
                                     val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                                     touchChannel.trySend {
@@ -481,7 +556,7 @@ fun VirtualScreenViewerDialog(
                             }
                         }
 
-                        // Density-accurate touch ripple indicator
+                        // Density-accurate target marker showing where tapped text will be inserted
                         val tap = lastTapOffset
                         if (tap != null) {
                             Box(
@@ -495,24 +570,70 @@ fun VirtualScreenViewerDialog(
                                     }
                                     .size(22.dp)
                                     .clip(CircleShape)
-                                    .background(CaramelLight.copy(alpha = 0.45f))
+                                    .background(CaramelLight.copy(alpha = 0.28f))
+                                    .border(1.5.dp, CaramelLight, CircleShape)
                             )
                         }
                     }
                 }
 
-                // Optional quick text input bar
+                val sendTextToTappedSpot: () -> Unit = {
+                    val clean = textInput.trim()
+                    if (clean.isNotEmpty()) {
+                        val targetCoords = lastTapNormalized
+                        val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
+                        val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                        textInput = ""
+                        if (targetCoords != null) {
+                            // Re-tap exact chosen spot so the clone input box stays focused before typing
+                            touchChannel.trySend {
+                                VirtualDisplayManager.sendTap(
+                                    account.packageName,
+                                    targetCoords.first,
+                                    targetCoords.second,
+                                    tw,
+                                    th
+                                )
+                                delay(220L)
+                                val ok = VirtualDisplayManager.sendText(account.packageName, clean)
+                                sendStatus = if (ok) "ส่งเข้าจุดที่จิ้มแล้ว" else "ส่งไม่สำเร็จ ลองจิ้มจุดเดิมอีกครั้ง"
+                            }
+                        } else {
+                            onSendText(clean)
+                            sendStatus = "ส่งข้อความแล้ว"
+                        }
+                    }
+                }
+
+                // Quick text input bar: tap clone spot -> tap input (device keyboard opens) -> paste/type -> send
                 AnimatedVisibility(visible = showTextBar && isVirtualActive) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         OutlinedTextField(
                             value = textInput,
                             onValueChange = { textInput = it },
-                            placeholder = { Text("พิมพ์ข้อความส่งเข้าจอ D$virtualDisplayId...", color = TextMuted) },
+                            placeholder = {
+                                Text(
+                                    text = sendStatus ?: if (lastTapNormalized != null) {
+                                        "แตะช่องนี้เพื่อพิมพ์/วาง → กดส่ง"
+                                    } else {
+                                        "จิ้มจุดในจอ แล้วแตะช่องนี้พิมพ์/วาง"
+                                    },
+                                    color = if (sendStatus?.startsWith("ส่งไม่") == true) CrimsonError
+                                        else if (sendStatus != null) EmeraldPrimary
+                                        else TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { sendTextToTappedSpot() }),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = CaramelLight,
                                 unfocusedBorderColor = WaffleBorder.copy(alpha = 0.4f),
@@ -522,25 +643,54 @@ fun VirtualScreenViewerDialog(
                                 unfocusedContainerColor = SurfaceSlate
                             ),
                             shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(textFocusRequester)
+                                .onFocusChanged { isTextFieldFocused = it.isFocused }
+                                .testTag("viewer_text_input")
                         )
+                        Surface(
+                            shape = CircleShape,
+                            color = SurfaceSlateHigh,
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clickable {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val clip = cm?.primaryClip
+                                    val clipText = if (clip != null && clip.itemCount > 0) {
+                                        clip.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                    } else {
+                                        ""
+                                    }
+                                    if (clipText.isNotBlank()) {
+                                        textInput = clipText.replace("\n", " ").replace("\r", "").trim()
+                                    }
+                                }
+                                .testTag("viewer_paste_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentPaste,
+                                    contentDescription = "วางข้อความที่คัดลอก",
+                                    tint = CaramelLight,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
                         Surface(
                             shape = CircleShape,
                             color = CaramelDeep,
                             modifier = Modifier
-                                .size(48.dp)
-                                .clickable {
-                                    if (textInput.isNotBlank()) {
-                                        onSendText(textInput)
-                                        textInput = ""
-                                    }
-                                }
+                                .size(46.dp)
+                                .clickable { sendTextToTappedSpot() }
+                                .testTag("viewer_send_text_button")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.Send,
-                                    contentDescription = "ส่ง",
-                                    tint = OnAccentDark
+                                    contentDescription = "ส่งเข้าจุดที่จิ้ม",
+                                    tint = OnAccentDark,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
@@ -571,7 +721,16 @@ fun VirtualScreenViewerDialog(
                             icon = Icons.Rounded.Keyboard,
                             bg = if (showTextBar) CaramelLight.copy(alpha = 0.25f) else SurfaceSlateHigh,
                             fg = CaramelLight,
-                            onClick = { showTextBar = !showTextBar },
+                            onClick = {
+                                if (showTextBar) {
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus()
+                                    showTextBar = false
+                                } else {
+                                    showTextBar = true
+                                    pendingFocusKeyboard = true
+                                }
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }

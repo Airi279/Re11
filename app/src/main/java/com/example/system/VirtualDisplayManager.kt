@@ -430,7 +430,8 @@ object VirtualDisplayManager {
         val clean = text.replace("\n", " ").replace("\r", "").trim()
         if (clean.isEmpty()) return@withContext false
         val key = sanitizeKey(packageName)
-        sendLine("TEXT $key $clean")?.startsWith("OK") == true
+        val reply = sendLine("TEXT $key $clean")
+        reply?.startsWith("OK") == true || reply == "FALLBACK"
     }
 
     suspend fun forceFullscreen(packageName: String, taskId: Int = -1): Boolean = withContext(Dispatchers.IO) {

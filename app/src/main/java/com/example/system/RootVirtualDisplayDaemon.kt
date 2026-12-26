@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v13"
+    const val PROTOCOL_VERSION = "v15"
     private const val SYSTEM_UID = 1000
     private const val SHELL_UID = 2000
     private val uidLock = Any()
@@ -54,6 +54,7 @@ object RootVirtualDisplayDaemon {
     private const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 64
     private const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1024
     private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+    private const val DISPLAY_IME_POLICY_HIDE = 2
 
     @Volatile
     private var authToken: String = ""
@@ -456,11 +457,18 @@ object RootVirtualDisplayDaemon {
                         writeLine(output, "ERR no_session")
                         return
                     }
-                    if (text.isNotEmpty()) {
-                        val encoded = text.replace(" ", "%s")
-                        execInput("-d", session.displayId.toString(), "text", encoded)
+                    if (text.isEmpty()) {
+                        writeLine(output, "OK")
+                        return
                     }
-                    writeLine(output, "OK")
+                    val injected = injectTextEvents(session.displayId, text)
+                    if (injected) {
+                        writeLine(output, "OK")
+                    } else {
+                        val encoded = text.replace(" ", "%s")
+                        val fbOk = execInput("-d", session.displayId.toString(), "text", encoded)
+                        writeLine(output, if (fbOk) "FALLBACK" else "ERR text_failed")
+                    }
                 }
 
                 "FULLSCREEN" -> {
@@ -970,6 +978,60 @@ object RootVirtualDisplayDaemon {
         false
     }
 
+    @Suppress("DEPRECATION")
+    private fun injectTextEvents(displayId: Int, text: String): Boolean = try {
+        val (im, inject) = resolveInputManagerAndInject() ?: return false
+        val setDisp = cachedKeySetDisplayIdMethod ?: KeyEvent::class.java
+            .getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            .also { cachedKeySetDisplayIdMethod = it }
+        val kcm = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+        var sentAny = false
+        var allOk = true
+        for (ch in text) {
+            val mapped = runCatching { kcm.getEvents(charArrayOf(ch)) }.getOrNull()
+            if (mapped != null && mapped.isNotEmpty()) {
+                val baseTime = SystemClock.uptimeMillis()
+                val keyDownTimes = HashMap<Int, Long>(4)
+                for (rawEv in mapped) {
+                    val eventTime = maxOf(SystemClock.uptimeMillis(), baseTime)
+                    val downTime = if (rawEv.action == KeyEvent.ACTION_DOWN) {
+                        keyDownTimes[rawEv.keyCode] = eventTime
+                        eventTime
+                    } else {
+                        keyDownTimes[rawEv.keyCode] ?: baseTime
+                    }
+                    val ev = KeyEvent(
+                        downTime,
+                        eventTime,
+                        rawEv.action,
+                        rawEv.keyCode,
+                        rawEv.repeatCount,
+                        rawEv.metaState,
+                        android.view.KeyCharacterMap.VIRTUAL_KEYBOARD,
+                        rawEv.scanCode,
+                        rawEv.flags,
+                        InputDevice.SOURCE_KEYBOARD
+                    )
+                    setDisp.invoke(ev, displayId)
+                    val ok = inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+                    if (ok) sentAny = true else allOk = false
+                    SystemClock.sleep(10L)
+                }
+            } else {
+                // Non-ASCII fallback via ACTION_MULTIPLE targeted to this virtual display
+                val now = SystemClock.uptimeMillis()
+                val multi = KeyEvent(now, ch.toString(), android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0)
+                setDisp.invoke(multi, displayId)
+                val ok = inject.invoke(im, multi, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+                if (ok) sentAny = true else allOk = false
+                SystemClock.sleep(10L)
+            }
+        }
+        sentAny && allOk
+    } catch (_: Throwable) {
+        false
+    }
+
     private fun injectMotionEvent(
         displayId: Int,
         action: Int,
@@ -1171,6 +1233,11 @@ object RootVirtualDisplayDaemon {
             runCatching {
                 cls.getMethod("setShouldShowIme", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
                     .invoke(wm, displayId, false)
+            }
+            // Must be called AFTER setShouldShowIme(false) so Android 11+ overrides FALLBACK_DISPLAY (1) with HIDE (2)
+            runCatching {
+                cls.getMethod("setDisplayImePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                    .invoke(wm, displayId, DISPLAY_IME_POLICY_HIDE)
             }
             for (name in listOf("setWindowingMode", "setDisplayWindowingMode", "setForcedDisplayWindowingMode")) {
                 runCatching {
