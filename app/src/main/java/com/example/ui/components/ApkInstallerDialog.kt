@@ -88,7 +88,7 @@ fun ApkInstallerDialog(
                     modifier = Modifier.size(22.dp)
                 )
                 Text(
-                    text = "โหลด / ติดตั้ง APK",
+                    text = "ติดตั้งตัวโคลน",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary
                 )

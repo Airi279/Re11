@@ -45,15 +45,17 @@ import java.util.concurrent.atomic.AtomicReference
 object RootVirtualDisplayDaemon {
 
     const val DEFAULT_PORT = 18082
-    const val PROTOCOL_VERSION = "v15"
+    const val PROTOCOL_VERSION = "v16"
     private const val SYSTEM_UID = 1000
     private const val SHELL_UID = 2000
     private val uidLock = Any()
+    private val textInjectLock = Any()
     private const val VIRTUAL_DISPLAY_FLAG_PUBLIC = 1
     private const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY = 8
     private const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 64
     private const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1024
     private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+    private const val INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH = 2
     private const val DISPLAY_IME_POLICY_HIDE = 2
 
     @Volatile
@@ -461,13 +463,16 @@ object RootVirtualDisplayDaemon {
                         writeLine(output, "OK")
                         return
                     }
-                    val injected = injectTextEvents(session.displayId, text)
-                    if (injected) {
-                        writeLine(output, "OK")
-                    } else {
-                        val encoded = text.replace(" ", "%s")
-                        val fbOk = execInput("-d", session.displayId.toString(), "text", encoded)
-                        writeLine(output, if (fbOk) "FALLBACK" else "ERR text_failed")
+                    // Serialize text injection across synced displays so Android 10 InputDispatcher never interleaves keys
+                    synchronized(textInjectLock) {
+                        val injected = injectTextEvents(session.displayId, text)
+                        if (injected) {
+                            writeLine(output, "OK")
+                        } else {
+                            val encoded = text.replace(" ", "%s")
+                            val fbOk = execInput("-d", session.displayId.toString(), "text", encoded)
+                            writeLine(output, if (fbOk) "FALLBACK" else "ERR text_failed")
+                        }
                     }
                 }
 
@@ -996,9 +1001,13 @@ object RootVirtualDisplayDaemon {
             val now = SystemClock.uptimeMillis()
             val multi = KeyEvent(now, chunk, android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0)
             setDisp.invoke(multi, displayId)
-            val ok = inject.invoke(im, multi, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+            val ok = runCatching {
+                inject.invoke(im, multi, INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH) == true
+            }.getOrElse {
+                inject.invoke(im, multi, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+            }
             if (ok) sentAny = true else allOk = false
-            SystemClock.sleep(4L)
+            SystemClock.sleep(10L)
         }
 
         for (ch in text) {
@@ -1028,9 +1037,13 @@ object RootVirtualDisplayDaemon {
                         InputDevice.SOURCE_KEYBOARD
                     )
                     setDisp.invoke(ev, displayId)
-                    val ok = inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+                    val ok = runCatching {
+                        inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH) == true
+                    }.getOrElse {
+                        inject.invoke(im, ev, INJECT_INPUT_EVENT_MODE_ASYNC) == true
+                    }
                     if (ok) sentAny = true else allOk = false
-                    SystemClock.sleep(2L)
+                    SystemClock.sleep(8L)
                 }
             } else {
                 unicodeBuf.append(ch)

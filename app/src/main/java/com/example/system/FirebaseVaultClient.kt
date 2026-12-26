@@ -408,7 +408,7 @@ object FirebaseVaultClient {
                 ultraLowMode = legacyUltra,
                 optDisable3dRender = obj.optBoolean("optDisable3dRender", optDefault),
                 optFpsCapEnabled = obj.optBoolean("optFpsCapEnabled", optDefault),
-                optFpsCapValue = obj.optInt("optFpsCapValue", 5).coerceIn(1, 240),
+                optFpsCapValue = obj.optInt("optFpsCapValue", 15).coerceIn(1, 240),
                 optPotatoMode = obj.optBoolean("optPotatoMode", optDefault),
                 optPeriodicGc = obj.optBoolean("optPeriodicGc", optDefault),
                 optClearCache = obj.optBoolean("optClearCache", optDefault),

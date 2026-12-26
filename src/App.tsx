@@ -199,8 +199,8 @@ export default function App() {
   const [ultraLowMode, setUltraLowMode] = useState(true);
   const [optDisable3d, setOptDisable3d] = useState(true);
   const [optFpsCapEnabled, setOptFpsCapEnabled] = useState(true);
-  const [optFpsCapValue, setOptFpsCapValue] = useState(5);
-  const [fpsCapDraft, setFpsCapDraft] = useState('5');
+  const [optFpsCapValue, setOptFpsCapValue] = useState(15);
+  const [fpsCapDraft, setFpsCapDraft] = useState('15');
   const [optPotatoMode, setOptPotatoMode] = useState(true);
   const [optPeriodicGc, setOptPeriodicGc] = useState(true);
   const [optStripTextures, setOptStripTextures] = useState(true);
@@ -439,7 +439,7 @@ export default function App() {
           : { title: 'ตั้งค่ารีโมต', subtitle: 'ซิงก์ห้องส่วนตัว • ส่งการตั้งค่าไปคลาวด์', display: false }
       : workerTab === 'rejoin'
         ? {
-            title: 'Sessions',
+            title: 'Ice Cream',
             subtitle: `ทั้งหมด ${enabledClones.length} • ทำงาน ${inGameCount + waitingCount} • หยุด ${disconnectedCount}`,
             display: false,
           }
@@ -656,7 +656,7 @@ export default function App() {
                   className="h-[36px] px-3 rounded-full bg-[#362017] border border-[#4ADE80]/45 text-[#4ADE80] text-[11.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer hover:bg-[#43291E]"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>โหลด APK</span>
+                  <span>ติดตั้งตัวโคลน</span>
                 </button>
                 <button
                   type="button"
@@ -907,13 +907,20 @@ export default function App() {
 
                 const sendViewerPayload = (raw: string, singleSuccessMsg: string) => {
                   const cleaned = raw.replace(/\n/g, ' ').replace(/\r/g, '').trim();
-                  if (!cleaned) return;
+                  if (!cleaned) {
+                    if (viewerLastSentText) {
+                      setViewerPendingAutoPaste(viewerLastSentText);
+                      setViewerSendStatus(null);
+                      showToast('พร้อมวาง 1 ที แตะช่องในจอโคลนให้กะพริบเพื่อวางออโต้');
+                    }
+                    return;
+                  }
                   setViewerLastSentText(cleaned);
                   setViewerPendingAutoPaste(null);
                   setViewerText('');
                   const msg =
                     targetCount > 1
-                      ? `วางและส่งแล้ว ${targetCount}/${targetCount} จอ`
+                      ? `ส่งแล้ว ${targetCount}/${targetCount} จอ`
                       : singleSuccessMsg;
                   setViewerSendStatus(msg);
                   window.setTimeout(() => {
@@ -923,7 +930,7 @@ export default function App() {
                     targetCount > 1
                       ? `ส่งข้อความ "${cleaned}" พร้อมกัน ${targetCount} จอ`
                       : displayId !== null
-                        ? `ส่งข้อความ "${cleaned}" ไปที่ D${displayId}`
+                        ? `ส่งข้อความ "${cleaned}" เข้าช่องที่กะพริบบน D${displayId}`
                         : 'พรีวิว: ต้องเปิด Virtual: ON ก่อนส่งข้อความ'
                   );
                 };
@@ -1083,44 +1090,7 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Single-shot Auto-Paste Retry Banner */}
-                      {viewerTextOpen &&
-                        useVirtualDisplays &&
-                        (viewerPendingAutoPaste !== null || viewerLastSentText !== null) && (
-                          <div className="px-3 pb-1.5 bg-[#160D09]">
-                            {viewerPendingAutoPaste !== null ? (
-                              <div className="px-2.5 py-1.5 rounded-[10px] bg-[#E09145]/20 border border-[#E09145]/70 flex items-center justify-between gap-2">
-                                <span className="text-[10.5px] font-semibold text-[#E09145] truncate">
-                                  รอจิ้ม 1 ที: แตะช่องในจอโคลนเพื่อวางออโต้
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setViewerPendingAutoPaste(null);
-                                    setViewerSendStatus(null);
-                                  }}
-                                  className="text-[10.5px] font-bold text-[#F87171] shrink-0 cursor-pointer"
-                                >
-                                  ยกเลิก
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (!viewerLastSentText) return;
-                                  setViewerPendingAutoPaste(viewerLastSentText);
-                                  setViewerSendStatus('แตะช่องในจอโคลนเพื่อวาง 1 ที');
-                                }}
-                                className="w-full px-2.5 py-1.5 rounded-[10px] bg-[#2D1C15] border border-[#C68B59]/35 text-left text-[10.5px] font-semibold text-[#D7C0AE] truncate cursor-pointer hover:bg-[#3A241B]"
-                              >
-                                ยังไม่เข้า? แตะตรงนี้เพื่อรอจิ้มแล้ววางออโต้ 1 ที
-                              </button>
-                            )}
-                          </div>
-                        )}
-
-                      {/* Quick Text Input Bar (1-Tap Paste & Send) */}
+                      {/* Quick Text Input Bar (Tap Paste to arm direct 1-shot tap-to-paste, OR type & press Send) */}
                       {viewerTextOpen && useVirtualDisplays && (
                         <div className="px-3 pb-2.5 bg-[#160D09] flex items-center gap-1.5">
                           <input
@@ -1133,23 +1103,34 @@ export default function App() {
                               }
                             }}
                             placeholder={
-                              viewerSendStatus ??
-                              (viewerLastTapNorm
-                                ? 'กดวางส่งทันที หรือแตะพิมพ์ → ส่ง'
-                                : 'จิ้มจุดในจอ แล้วกดวาง หรือพิมพ์')
+                              viewerPendingAutoPaste
+                                ? 'พร้อมวาง 1 ที: แตะช่องในจอโคลนได้เลย'
+                                : viewerSendStatus ??
+                                  (viewerLastTapNorm
+                                    ? 'พิมพ์/วางข้อความแล้วกดส่ง (ไม่เข้ากดส่งซ้ำ)'
+                                    : 'แตะช่องในจอโคลนให้กะพริบก่อน')
                             }
-                            className={`flex-1 h-[38px] px-2.5 rounded-[12px] bg-[#241610] border border-[#C68B59]/35 text-[11.5px] text-[#FFF8E7] outline-none focus:border-[#E09145] ${
-                              viewerSendStatus?.startsWith('ส่งไม่') ||
-                              viewerSendStatus === 'คลิปบอร์ดว่าง'
-                                ? 'placeholder:text-[#F87171]'
-                                : viewerSendStatus
-                                  ? 'placeholder:text-[#4ADE80]'
-                                  : 'placeholder:text-[#8E7360]'
+                            className={`flex-1 h-[38px] px-2.5 rounded-[12px] bg-[#241610] border text-[11.5px] text-[#FFF8E7] outline-none focus:border-[#E09145] ${
+                              viewerPendingAutoPaste ? 'border-[#E09145]/75' : 'border-[#C68B59]/35'
+                            } ${
+                              viewerPendingAutoPaste
+                                ? 'placeholder:text-[#E09145]'
+                                : viewerSendStatus?.startsWith('ส่งไม่') ||
+                                    viewerSendStatus === 'คลิปบอร์ดว่าง'
+                                  ? 'placeholder:text-[#F87171]'
+                                  : viewerSendStatus
+                                    ? 'placeholder:text-[#4ADE80]'
+                                    : 'placeholder:text-[#8E7360]'
                             }`}
                           />
                           <button
                             type="button"
                             onClick={async () => {
+                              if (viewerPendingAutoPaste) {
+                                setViewerPendingAutoPaste(null);
+                                setViewerSendStatus('ยกเลิกโหมดรอวางแล้ว');
+                                return;
+                              }
                               let clip = '';
                               try {
                                 clip = await navigator.clipboard.readText();
@@ -1162,19 +1143,19 @@ export default function App() {
                                 showToast('ไม่พบข้อความในคลิปบอร์ด (หรือเบราว์เซอร์จำกัดสิทธิ์)');
                                 return;
                               }
-                              if (viewerLastTapNorm) {
-                                sendViewerPayload(cleaned, 'วางและส่งแล้ว');
-                              } else {
-                                setViewerLastSentText(cleaned);
-                                setViewerPendingAutoPaste(cleaned);
-                                setViewerText('');
-                                setViewerSendStatus('แตะช่องในจอโคลนเพื่อวาง 1 ที');
-                                showToast('เตรียมข้อความแล้ว แตะช่องในจอเพื่อวางออโต้ 1 ที');
-                              }
+                              setViewerLastSentText(cleaned);
+                              setViewerPendingAutoPaste(cleaned);
+                              setViewerText('');
+                              setViewerSendStatus(null);
+                              showToast('พร้อมวาง 1 ที แตะช่องในจอโคลนเพื่อวางได้เลย');
                             }}
-                            title="วางและส่งข้อความที่คัดลอก"
-                            aria-label="วางและส่งข้อความที่คัดลอก"
-                            className="w-[38px] h-[38px] rounded-full bg-[#362017] text-[#E09145] border border-[#C68B59]/35 flex items-center justify-center shrink-0 cursor-pointer hover:bg-[#44281D]"
+                            title={viewerPendingAutoPaste ? 'ยกเลิกโหมดรอวาง' : 'เตรียมวาง 1 ที'}
+                            aria-label={viewerPendingAutoPaste ? 'ยกเลิกโหมดรอวาง' : 'เตรียมวาง 1 ที'}
+                            className={`w-[38px] h-[38px] rounded-full flex items-center justify-center shrink-0 cursor-pointer border transition ${
+                              viewerPendingAutoPaste
+                                ? 'bg-[#E09145] text-[#160D09] border-[#FFF8E7]/50'
+                                : 'bg-[#362017] text-[#E09145] border-[#C68B59]/35 hover:bg-[#44281D]'
+                            }`}
                           >
                             <ClipboardPaste className="w-4 h-4" />
                           </button>
@@ -1713,7 +1694,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => {
-                              const parsed = Math.max(1, Math.min(240, parseInt(fpsCapDraft || `${optFpsCapValue}`, 10) || 10));
+                              const parsed = Math.max(1, Math.min(240, parseInt(fpsCapDraft || `${optFpsCapValue}`, 10) || 15));
                               setOptFpsCapValue(parsed);
                               setFpsCapDraft(String(parsed));
                               showToast(
@@ -2588,7 +2569,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
-                          const parsed = Math.max(1, Math.min(240, parseInt(fpsCapDraft || `${optFpsCapValue}`, 10) || 5));
+                          const parsed = Math.max(1, Math.min(240, parseInt(fpsCapDraft || `${optFpsCapValue}`, 10) || 15));
                           setOptFpsCapValue(parsed);
                           setFpsCapDraft(String(parsed));
                           showToast(`ตั้งค่า FPS = ${parsed} สำหรับส่งไปคลาวด์แล้ว`);
@@ -2872,7 +2853,7 @@ export default function App() {
           >
             <div className="flex items-center gap-2">
               <Download className="w-5 h-5 text-[#4ADE80]" />
-              <div className="text-[16px] font-bold text-[#FFF8E7]">โหลด / ติดตั้ง APK</div>
+              <div className="text-[16px] font-bold text-[#FFF8E7]">ติดตั้งตัวโคลน</div>
             </div>
 
             <p className="text-[12px] leading-[17px] text-[#D7C0AE]">

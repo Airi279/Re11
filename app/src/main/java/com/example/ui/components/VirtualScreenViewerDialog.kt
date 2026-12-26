@@ -504,7 +504,7 @@ fun VirtualScreenViewerDialog(
                                             }.awaitAll()
                                         }
                                         if (autoPaste != null) {
-                                            delay(220L)
+                                            delay(320L)
                                             val okCount = coroutineScope {
                                                 targets.map { targetPkg ->
                                                     async {
@@ -513,9 +513,9 @@ fun VirtualScreenViewerDialog(
                                                 }.awaitAll().count { it }
                                             }
                                             sendStatus = if (targets.size > 1) {
-                                                if (okCount > 0) "วางออโต้แล้ว $okCount/${targets.size} จอ" else "ส่งไม่สำเร็จ กดรอวางใหม่ได้"
+                                                if (okCount > 0) "วางออโต้แล้ว $okCount/${targets.size} จอ" else "ส่งไม่สำเร็จ ลองกดวางใหม่"
                                             } else {
-                                                if (okCount > 0) "วางออโต้เข้าจุดที่จิ้มแล้ว" else "ส่งไม่สำเร็จ กดรอวางใหม่ได้"
+                                                if (okCount > 0) "วางออโต้เข้าจุดที่จิ้มแล้ว" else "ส่งไม่สำเร็จ ลองกดวางใหม่"
                                             }
                                         }
                                     }
@@ -696,125 +696,51 @@ fun VirtualScreenViewerDialog(
 
                 val sendTextPayload: (String, String) -> Unit = { raw, successMsg ->
                     val clean = raw.replace("\n", " ").replace("\r", "").trim()
-                    if (clean.isNotEmpty()) {
+                    if (clean.isEmpty()) {
+                        // Empty Send after a prior send arms single-shot tap-to-paste retry (no extra banner)
+                        val retry = lastSentText
+                        if (retry != null) {
+                            pendingAutoPasteText = retry
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                            sendStatus = null
+                        }
+                    } else {
                         lastSentText = clean
                         pendingAutoPasteText = null
-                        val targetCoords = lastTapNormalized
-                        val tw = liveBitmap?.width?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_WIDTH
-                        val th = liveBitmap?.height?.takeIf { it > 0 } ?: VirtualDisplayManager.DEFAULT_HEIGHT
                         keyboardController?.hide()
                         focusManager.clearFocus()
                         textInput = ""
                         val targets = effectiveTargets()
-                        if (targetCoords != null) {
-                            // Re-tap exact chosen spot on all target displays so input boxes stay focused before pasting
-                            touchChannel.trySend {
-                                coroutineScope {
-                                    targets.forEach { targetPkg ->
-                                        launch {
-                                            VirtualDisplayManager.sendTap(
-                                                targetPkg,
-                                                targetCoords.first,
-                                                targetCoords.second,
-                                                tw,
-                                                th
-                                            )
-                                        }
+                        // Send directly into the already-focused/blinking input box without re-tapping it
+                        touchChannel.trySend {
+                            val okCount = coroutineScope {
+                                targets.map { targetPkg ->
+                                    async {
+                                        VirtualDisplayManager.sendText(targetPkg, clean)
                                     }
-                                }
-                                delay(220L)
-                                val okCount = coroutineScope {
-                                    targets.map { targetPkg ->
-                                        async {
-                                            VirtualDisplayManager.sendText(targetPkg, clean)
-                                        }
-                                    }.awaitAll().count { it }
-                                }
-                                sendStatus = if (targets.size > 1) {
-                                    if (okCount > 0) "วางและส่งแล้ว $okCount/${targets.size} จอ" else "ส่งไม่สำเร็จ ลองกดรอจิ้มวางใหม่"
-                                } else {
-                                    if (okCount > 0) successMsg else "ส่งไม่สำเร็จ ลองกดรอจิ้มวางใหม่"
-                                }
+                                }.awaitAll().count { it }
                             }
-                        } else if (targets.size > 1) {
-                            touchChannel.trySend {
-                                val okCount = coroutineScope {
-                                    targets.map { targetPkg ->
-                                        async {
-                                            VirtualDisplayManager.sendText(targetPkg, clean)
-                                        }
-                                    }.awaitAll().count { it }
-                                }
-                                sendStatus = if (okCount > 0) "ส่งแล้ว $okCount/${targets.size} จอ" else "ส่งไม่สำเร็จ ลองกดรอจิ้มวางใหม่"
+                            if (okCount == 0) {
+                                // Auto-arm single-shot retry on next tap if injection failed
+                                pendingAutoPasteText = clean
+                                sendStatus = "ส่งไม่เข้า แตะช่องที่จะวางอีกครั้งเพื่อวางออโต้ 1 ที"
+                            } else if (targets.size > 1) {
+                                sendStatus = "ส่งแล้ว $okCount/${targets.size} จอ"
+                            } else {
+                                sendStatus = successMsg
                             }
-                        } else {
-                            onSendText(clean)
-                            sendStatus = successMsg
                         }
                     }
                 }
 
                 val sendTextToTappedSpot: () -> Unit = {
-                    sendTextPayload(textInput, "ส่งเข้าจุดที่จิ้มแล้ว")
+                    sendTextPayload(textInput, "ส่งเข้าช่องที่กำลังกะพริบแล้ว")
                 }
 
-                // Single-shot tap-to-auto-paste retry banner (prevents double-paste)
-                AnimatedVisibility(visible = showTextBar && isVirtualActive && (pendingAutoPasteText != null || lastSentText != null)) {
-                    val isArmed = pendingAutoPasteText != null
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isArmed) CaramelLight.copy(alpha = 0.2f) else SurfaceSlateHigh,
-                        border = BorderStroke(
-                            1.dp,
-                            if (isArmed) CaramelLight.copy(alpha = 0.7f) else WaffleBorder.copy(alpha = 0.35f)
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(enabled = !isArmed) {
-                                lastSentText?.let { retry ->
-                                    pendingAutoPasteText = retry
-                                    sendStatus = "แตะช่องในจอโคลนเพื่อวาง 1 ที"
-                                }
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = if (isArmed) {
-                                    "รอจิ้ม 1 ที: แตะช่องในจอโคลนเพื่อวางออโต้"
-                                } else {
-                                    "ยังไม่เข้า? แตะตรงนี้เพื่อรอจิ้มแล้ววางออโต้ 1 ที"
-                                },
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (isArmed) CaramelLight else TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (isArmed) {
-                                Text(
-                                    text = "ยกเลิก",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = CrimsonError,
-                                    modifier = Modifier
-                                        .clickable {
-                                            pendingAutoPasteText = null
-                                            sendStatus = null
-                                        }
-                                        .padding(start = 10.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Quick text input bar: tap clone spot -> 1-tap Paste (auto-sends) OR tap input (device keyboard) -> type -> send
+                // Quick text input bar: tap Paste to arm direct 1-shot tap-to-paste on the clone, OR type & press Send
                 AnimatedVisibility(visible = showTextBar && isVirtualActive) {
+                    val isPasteArmed = pendingAutoPasteText != null
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -825,12 +751,17 @@ fun VirtualScreenViewerDialog(
                             onValueChange = { textInput = it },
                             placeholder = {
                                 Text(
-                                    text = sendStatus ?: if (lastTapNormalized != null) {
-                                        "กดวางส่งทันที หรือแตะพิมพ์ → ส่ง"
+                                    text = if (isPasteArmed) {
+                                        "พร้อมวาง 1 ที: แตะช่องในจอโคลนได้เลย"
                                     } else {
-                                        "จิ้มจุดในจอ แล้วกดวาง หรือพิมพ์"
+                                        sendStatus ?: if (lastTapNormalized != null) {
+                                            "พิมพ์/วางข้อความแล้วกดส่ง (ไม่เข้ากดส่งซ้ำ)"
+                                        } else {
+                                            "แตะช่องในจอโคลนให้กะพริบก่อน"
+                                        }
                                     },
-                                    color = if (sendStatus?.startsWith("ส่งไม่") == true || sendStatus == "คลิปบอร์ดว่าง") CrimsonError
+                                    color = if (isPasteArmed) CaramelLight
+                                        else if (sendStatus?.startsWith("ส่งไม่") == true || sendStatus == "คลิปบอร์ดว่าง") CrimsonError
                                         else if (sendStatus != null) EmeraldPrimary
                                         else TextMuted,
                                     maxLines = 1,
@@ -842,7 +773,8 @@ fun VirtualScreenViewerDialog(
                             keyboardActions = KeyboardActions(onSend = { sendTextToTappedSpot() }),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = CaramelLight,
-                                unfocusedBorderColor = WaffleBorder.copy(alpha = 0.4f),
+                                unfocusedBorderColor = if (isPasteArmed) CaramelLight.copy(alpha = 0.75f)
+                                    else WaffleBorder.copy(alpha = 0.4f),
                                 focusedTextColor = TextPrimary,
                                 unfocusedTextColor = TextPrimary,
                                 focusedContainerColor = SurfaceSlate,
@@ -857,10 +789,16 @@ fun VirtualScreenViewerDialog(
                         )
                         Surface(
                             shape = CircleShape,
-                            color = SurfaceSlateHigh,
+                            color = if (isPasteArmed) CaramelLight else SurfaceSlateHigh,
+                            border = if (isPasteArmed) BorderStroke(1.5.dp, TextPrimary.copy(alpha = 0.5f)) else null,
                             modifier = Modifier
                                 .size(44.dp)
                                 .clickable {
+                                    if (pendingAutoPasteText != null) {
+                                        pendingAutoPasteText = null
+                                        sendStatus = "ยกเลิกโหมดรอวางแล้ว"
+                                        return@clickable
+                                    }
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                     val clip = cm?.primaryClip
                                     val clipText = if (clip != null && clip.itemCount > 0) {
@@ -871,15 +809,14 @@ fun VirtualScreenViewerDialog(
                                     val cleaned = clipText.replace("\n", " ").replace("\r", "").trim()
                                     if (cleaned.isEmpty()) {
                                         sendStatus = "คลิปบอร์ดว่าง"
-                                    } else if (lastTapNormalized != null) {
-                                        // 1-tap paste & send straight to the tapped clone spot
-                                        sendTextPayload(cleaned, "วางและส่งแล้ว")
                                     } else {
-                                        // Arm single-shot auto-paste on the next tap inside the clone screen
+                                        // Arm single-shot auto-paste directly on the next clone tap (no extra banner)
                                         lastSentText = cleaned
                                         pendingAutoPasteText = cleaned
                                         textInput = ""
-                                        sendStatus = "แตะช่องในจอโคลนเพื่อวาง 1 ที"
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus()
+                                        sendStatus = null
                                     }
                                 }
                                 .testTag("viewer_paste_button")
@@ -887,8 +824,8 @@ fun VirtualScreenViewerDialog(
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentPaste,
-                                    contentDescription = "วางและส่งข้อความที่คัดลอก",
-                                    tint = CaramelLight,
+                                    contentDescription = if (isPasteArmed) "ยกเลิกโหมดรอวาง" else "เตรียมวาง 1 ที",
+                                    tint = if (isPasteArmed) OnAccentDark else CaramelLight,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }

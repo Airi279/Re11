@@ -197,7 +197,7 @@ fun RejoinMonitorScreen(
         ) {
             item(key = "header") {
                 MeltingChocolateDripHeader(
-                    title = "Sessions",
+                    title = "Ice Cream",
                     subtitle = if (isSamplePreviewActive) {
                         "โหมดตัวอย่าง • 4 จอ (ไม่ใช่จอจริง)"
                     } else {
@@ -407,7 +407,7 @@ fun RejoinMonitorScreen(
                         modifier = Modifier.testTag("go_to_accounts_button")
                     )
                     ToolbarPillButton(
-                        text = if (isInstallingApk) "กำลังโหลด..." else "โหลด APK",
+                        text = if (isInstallingApk) "กำลังติดตั้ง..." else "ติดตั้งตัวโคลน",
                         icon = Icons.Outlined.CloudDownload,
                         containerColor = SurfaceSlateHigh,
                         contentColor = EmeraldPrimary,

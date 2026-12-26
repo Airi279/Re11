@@ -316,7 +316,7 @@ class AppPreferencesRepository(private val context: Context) {
             ultraLowMode = prefs[Keys.ULTRA_LOW_MODE] ?: false,
             optDisable3dRender = prefs[Keys.OPT_DISABLE_3D_RENDER] ?: false,
             optFpsCapEnabled = prefs[Keys.OPT_FPS_CAP_ENABLED] ?: false,
-            optFpsCapValue = (prefs[Keys.OPT_FPS_CAP_VALUE] ?: 5).coerceIn(1, 240),
+            optFpsCapValue = (prefs[Keys.OPT_FPS_CAP_VALUE] ?: 15).coerceIn(1, 240),
             optPotatoMode = prefs[Keys.OPT_POTATO_MODE] ?: false,
             optPeriodicGc = prefs[Keys.OPT_PERIODIC_GC] ?: false,
             optClearCache = prefs[Keys.OPT_CLEAR_CACHE] ?: false,
