@@ -23,6 +23,7 @@ data class CookieValidationResult(
     val userId: String = "",
     val reason: String = "",
     val cookieMissing: Boolean = false,
+    val isPermanentInvalid: Boolean = false,
     val checkedAtMs: Long = System.currentTimeMillis()
 )
 
@@ -55,32 +56,50 @@ object CookieValidator {
 
     private val dbCookieCache = ConcurrentHashMap<String, CachedCookieRead>()
     private val validationCache = ConcurrentHashMap<String, CachedValidation>()
+    private val consecutive401Counts = ConcurrentHashMap<String, Int>()
 
-    private val invalidBodyKeywords = listOf(
-        "moderated",
-        "banned",
-        "ban ",
-        "locked",
-        "suspended",
-        "challenge",
-        "two-step",
-        "2-step",
-        "captcha",
-        "verify",
-        "invalid cookie",
-        "unauthorized",
-        "account has been"
+    private val invalidBodyPatterns = listOf(
+        Regex("""\bmoderated\b"""),
+        Regex("""\bbanned\b"""),
+        Regex("""\bban\b"""),
+        Regex("""\blocked\b"""),
+        Regex("""\bsuspended\b"""),
+        Regex("""\bchallenge\b"""),
+        Regex("""\btwo-step\b"""),
+        Regex("""\b2-step\b"""),
+        Regex("""\bcaptcha\b"""),
+        Regex("""\binvalid cookie\b"""),
+        Regex("""\baccount has been\b""")
+    )
+
+    private val challengeBodyPatterns = listOf(
+        Regex("""\bchallenge\b"""),
+        Regex("""\bcaptcha\b"""),
+        Regex("""\btwo-step\b"""),
+        Regex("""\b2-step\b"""),
+        Regex("""\bverification required\b"""),
+        Regex("""\bverify your account\b""")
+    )
+
+    private val bannedBodyPatterns = listOf(
+        Regex("""\bmoderated\b"""),
+        Regex("""\bbanned\b"""),
+        Regex("""\bban\b"""),
+        Regex("""\bsuspended\b"""),
+        Regex("""\baccount has been\b""")
     )
 
     fun invalidate(packageName: String) {
         if (packageName.isBlank()) return
         dbCookieCache.remove(packageName)
         validationCache.remove(packageName)
+        consecutive401Counts.remove(packageName)
     }
 
     fun invalidateAll() {
         dbCookieCache.clear()
         validationCache.clear()
+        consecutive401Counts.clear()
     }
 
     /**
@@ -152,7 +171,23 @@ object CookieValidator {
             }
         }
 
-        val result = queryRobloxAuthenticated(cleaned)
+        val result = queryRobloxAuthenticated(cleaned).let { raw ->
+            if (raw.validity == CookieValidity.INVALID_OR_LOCKED && raw.reason.startsWith("HTTP 401:")) {
+                val count = (consecutive401Counts[packageName] ?: 0) + 1
+                consecutive401Counts[packageName] = count
+                if (count < 2) {
+                    CookieValidationResult(
+                        validity = CookieValidity.UNKNOWN,
+                        reason = "HTTP 401 (ครั้งที่ $count/2) — รอยืนยันซ้ำก่อนตีเป็นคุกกี้เสีย"
+                    )
+                } else {
+                    raw
+                }
+            } else {
+                consecutive401Counts.remove(packageName)
+                raw
+            }
+        }
         val ttlMs = when (result.validity) {
             CookieValidity.VALID -> VALID_TTL_MS
             CookieValidity.INVALID_OR_LOCKED -> INVALID_TTL_MS
@@ -207,27 +242,37 @@ object CookieValidator {
                 HttpURLConnection.HTTP_UNAUTHORIZED -> {
                     CookieValidationResult(
                         validity = CookieValidity.INVALID_OR_LOCKED,
-                        reason = "HTTP 401: คุกกี้หมดอายุ/หลุดล็อกอิน/โดนเปลี่ยนรหัส"
+                        reason = "HTTP 401: คุกกี้เสีย/หมดอายุ/หลุดล็อกอิน/โดนเปลี่ยนรหัส",
+                        isPermanentInvalid = true
                     )
                 }
 
                 HttpURLConnection.HTTP_FORBIDDEN -> {
                     val body = readStreamSafe(conn.errorStream ?: conn.inputStream)
                     val lower = body.lowercase()
-                    val isModerationOrChallenge = hasChallengeHeader ||
-                        invalidBodyKeywords.any { lower.contains(it) }
+                    val isChallengeOrVerify = hasChallengeHeader ||
+                        challengeBodyPatterns.any { it.containsMatchIn(lower) }
+                    val isBannedOrModerated = bannedBodyPatterns.any { it.containsMatchIn(lower) }
+                    val isModerationOrChallenge = isChallengeOrVerify ||
+                        isBannedOrModerated ||
+                        invalidBodyPatterns.any { it.containsMatchIn(lower) }
                     if (isModerationOrChallenge) {
+                        val isPermanent = isBannedOrModerated && !isChallengeOrVerify
                         val detail = when {
-                            hasChallengeHeader || lower.contains("challenge") || lower.contains("captcha") || lower.contains("verify") ->
+                            hasChallengeHeader || lower.contains("challenge") || lower.contains("captcha") ||
+                                lower.contains("verification required") || lower.contains("verify your account") ->
                                 "ติด Challenge/ยืนยันตัวตน"
                             lower.contains("two-step") || lower.contains("2-step") ->
                                 "ติด 2-Step Verification"
+                            isBannedOrModerated ->
+                                "บัญชีโดนแบน/ระงับ/Moderation"
                             else ->
-                                "บัญชีอาจโดนแบน/ล็อก/ตรวจสอบสิทธิ์"
+                                "บัญชีอาจโดนล็อก/ตรวจสอบสิทธิ์"
                         }
                         CookieValidationResult(
                             validity = CookieValidity.INVALID_OR_LOCKED,
-                            reason = "HTTP 403: $detail"
+                            reason = "HTTP 403: $detail",
+                            isPermanentInvalid = isPermanent
                         )
                     } else {
                         CookieValidationResult(

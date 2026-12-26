@@ -1,7 +1,5 @@
 package com.example.system
 
-import com.example.data.KeyReply
-import com.example.data.KeyRequest
 import com.example.data.RemoteCloudConfig
 import com.example.data.RemoteCommand
 import com.example.data.VaultAccountEntry
@@ -33,7 +31,15 @@ object FirebaseVaultClient {
 
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 10_000
+    const val DEFAULT_STALE_NODE_TTL_MS = 24 * 60 * 60 * 1000L
     private val PASSCODE_SAFE_REGEX = Regex("""[^A-Za-z0-9_-]""")
+
+    /**
+     * Optional Firebase Auth ID-token supplier for deployments enforcing Firebase Auth Rules.
+     * When null/blank, REST requests continue using the room-scoped path directly.
+     */
+    @Volatile
+    var authTokenProvider: (() -> String?)? = null
 
     fun normalizeAndValidateBaseUrl(rawUrl: String): String? {
         val cleaned = rawUrl.trim().trimEnd('/')
@@ -54,13 +60,17 @@ object FirebaseVaultClient {
         return cleaned.take(64)
     }
 
+    fun isStrongPasscode(raw: String): Boolean = sanitizeKey(raw).length >= 12
+
     private fun buildEndpoint(baseUrl: String, passcode: String, subPath: String): String? {
         val validBase = normalizeAndValidateBaseUrl(baseUrl) ?: return null
         val safeCode = sanitizeKey(passcode)
         if (safeCode.length < 3) return null
         val encodedCode = URLEncoder.encode(safeCode, "UTF-8")
         val normalizedSub = subPath.trimStart('/')
-        return "$validBase/vault/$encodedCode/$normalizedSub.json"
+        val token = authTokenProvider?.invoke()?.trim().orEmpty()
+        val authQuery = if (token.isNotEmpty()) "?auth=${URLEncoder.encode(token, "UTF-8")}" else ""
+        return "$validBase/vault/$encodedCode/$normalizedSub.json$authQuery"
     }
 
     suspend fun testConnection(baseUrl: String, passcode: String): Result<String> = withContext(Dispatchers.IO) {
@@ -84,7 +94,7 @@ object FirebaseVaultClient {
         val url = buildEndpoint(baseUrl, passcode, "accounts/$safeId")
             ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
         runCatching {
-            request("PUT", url, encodeVaultEntry(entry).toString())
+            request("PUT", url, encodeVaultEntry(entry, passcode).toString())
             Unit
         }
     }
@@ -100,7 +110,7 @@ object FirebaseVaultClient {
         runCatching {
             val patchObj = JSONObject()
             entries.forEach { entry ->
-                patchObj.put(sanitizeKey(entry.id), encodeVaultEntry(entry))
+                patchObj.put(sanitizeKey(entry.id), encodeVaultEntry(entry, passcode))
             }
             request("PATCH", url, patchObj.toString())
             Unit
@@ -136,13 +146,17 @@ object FirebaseVaultClient {
             while (keys.hasNext()) {
                 val key = keys.next()
                 val obj = root.optJSONObject(key) ?: continue
-                val cookie = obj.optString("cookie").trim()
+                val rawCookie = obj.optString("cookie").trim()
+                if (rawCookie.isEmpty()) continue
+                val cookie = CryptoVault.decryptForRoom(rawCookie, passcode).trim()
                 if (cookie.isEmpty()) continue
+                val rawPwd = obj.optString("password", "")
+                val password = if (rawPwd.isEmpty()) "" else CryptoVault.decryptForRoom(rawPwd, passcode)
                 result.add(
                     VaultAccountEntry(
                         id = obj.optString("id", key).ifBlank { key },
                         username = obj.optString("username", ""),
-                        password = obj.optString("password", ""),
+                        password = password,
                         cookie = cookie,
                         category = VaultCategory.fromKey(obj.optString("category")),
                         assignedDevice = obj.optString("assignedDevice", ""),
@@ -344,6 +358,24 @@ object FirebaseVaultClient {
                 .put("autoTileWindows", config.autoTileWindows)
                 .put("autoLowGraphics", config.autoLowGraphics)
                 .put("autoMuteAudio", config.autoMuteAudio)
+                .put("ultraLowMode", config.ultraLowMode)
+                .put("optDisable3dRender", config.optDisable3dRender)
+                .put("optFpsCapEnabled", config.optFpsCapEnabled)
+                .put("optFpsCapValue", config.optFpsCapValue.coerceIn(1, 240))
+                .put("optPotatoMode", config.optPotatoMode)
+                .put("optPeriodicGc", config.optPeriodicGc)
+                .put("optClearCache", config.optClearCache)
+                .put("optDisableAnimations", config.optDisableAnimations)
+                .put("optScaleDisplay", config.optScaleDisplay)
+                .put("optDisplayDpi", config.optDisplayDpi.coerceIn(240, 1000))
+                .put("optLightWatchdog", config.optLightWatchdog)
+                .put("optStripTexturesAndClothing", config.optStripTexturesAndClothing)
+                .put("optStripWorldLighting", config.optStripWorldLighting)
+                .put("optDisableOverlayPulse", config.optDisableOverlayPulse)
+                .put("optSlowOverlayStats", config.optSlowOverlayStats)
+                .put("optSlowHeartbeat", config.optSlowHeartbeat)
+                .put("optLockRefreshRate", config.optLockRefreshRate)
+                .put("optHideCoreGuiAndReassert3d", config.optHideCoreGuiAndReassert3d)
                 .put("customUserScript", config.customUserScript)
                 .put("defaultPlaceId", config.defaultPlaceId.filter { it.isDigit() }.take(32))
                 .put("defaultVipLink", config.defaultVipLink.trim().take(512))
@@ -363,6 +395,9 @@ object FirebaseVaultClient {
             val body = request("GET", url, null)
             if (body.isBlank() || body == "null") return@runCatching null
             val obj = JSONObject(body)
+            val legacyUltra = obj.optBoolean("ultraLowMode", true)
+            val hasExplicitUltra = obj.has("ultraLowMode")
+            val optDefault = if (hasExplicitUltra) legacyUltra else true
             RemoteCloudConfig(
                 checkIntervalSec = obj.optInt("checkIntervalSec", 10).coerceIn(3, 120),
                 disconnectTimeoutSec = obj.optInt("disconnectTimeoutSec", 90).coerceIn(10, 300),
@@ -370,6 +405,24 @@ object FirebaseVaultClient {
                 autoTileWindows = obj.optBoolean("autoTileWindows", true),
                 autoLowGraphics = obj.optBoolean("autoLowGraphics", true),
                 autoMuteAudio = obj.optBoolean("autoMuteAudio", true),
+                ultraLowMode = legacyUltra,
+                optDisable3dRender = obj.optBoolean("optDisable3dRender", optDefault),
+                optFpsCapEnabled = obj.optBoolean("optFpsCapEnabled", optDefault),
+                optFpsCapValue = obj.optInt("optFpsCapValue", 5).coerceIn(1, 240),
+                optPotatoMode = obj.optBoolean("optPotatoMode", optDefault),
+                optPeriodicGc = obj.optBoolean("optPeriodicGc", optDefault),
+                optClearCache = obj.optBoolean("optClearCache", optDefault),
+                optDisableAnimations = obj.optBoolean("optDisableAnimations", optDefault),
+                optScaleDisplay = obj.optBoolean("optScaleDisplay", false),
+                optDisplayDpi = obj.optInt("optDisplayDpi", 400).coerceIn(240, 1000),
+                optLightWatchdog = obj.optBoolean("optLightWatchdog", optDefault),
+                optStripTexturesAndClothing = obj.optBoolean("optStripTexturesAndClothing", optDefault),
+                optStripWorldLighting = obj.optBoolean("optStripWorldLighting", optDefault),
+                optDisableOverlayPulse = obj.optBoolean("optDisableOverlayPulse", optDefault),
+                optSlowOverlayStats = obj.optBoolean("optSlowOverlayStats", optDefault),
+                optSlowHeartbeat = obj.optBoolean("optSlowHeartbeat", optDefault),
+                optLockRefreshRate = obj.optBoolean("optLockRefreshRate", optDefault),
+                optHideCoreGuiAndReassert3d = obj.optBoolean("optHideCoreGuiAndReassert3d", optDefault),
                 customUserScript = obj.optString("customUserScript", ""),
                 defaultPlaceId = obj.optString("defaultPlaceId", "").filter { it.isDigit() }.take(32),
                 defaultVipLink = obj.optString("defaultVipLink", "").trim().take(512),
@@ -394,7 +447,7 @@ object FirebaseVaultClient {
         val url = buildEndpoint(baseUrl, passcode, "deliveries/$safeDev/$safeId")
             ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
         runCatching {
-            request("PUT", url, encodeVaultEntry(entry).toString())
+            request("PUT", url, encodeVaultEntry(entry, passcode).toString())
             Unit
         }
     }
@@ -416,13 +469,17 @@ object FirebaseVaultClient {
             while (keys.hasNext()) {
                 val key = keys.next()
                 val obj = root.optJSONObject(key) ?: continue
-                val cookie = obj.optString("cookie", "")
+                val rawCookie = obj.optString("cookie", "").trim()
+                if (rawCookie.isEmpty()) continue
+                val cookie = CryptoVault.decryptForRoom(rawCookie, passcode).trim()
                 if (cookie.length < 15) continue
+                val rawPwd = obj.optString("password", "")
+                val password = if (rawPwd.isEmpty()) "" else CryptoVault.decryptForRoom(rawPwd, passcode)
                 result.add(
                     VaultAccountEntry(
                         id = obj.optString("id", key),
                         username = obj.optString("username", ""),
-                        password = obj.optString("password", ""),
+                        password = password,
                         cookie = cookie,
                         category = VaultCategory.fromKey(obj.optString("category")),
                         assignedDevice = obj.optString("assignedDevice", ""),
@@ -453,167 +510,53 @@ object FirebaseVaultClient {
     }
 
     /**
-     * Delta Key Relay:
-     * - Worker pushes KeyRequest under /vault/{passcode}/keyRequests/{requestId}.json
-     * - Master replies with transient KeyReply under /vault/{passcode}/keyReplies/{safeDev}/{safePkg}.json
-     * - Worker writes delta_key via Root and deletes both transient nodes immediately.
+     * Removes expired transient nodes (`deliveries`) older than
+     * [maxAgeMs] so stale secrets never accumulate on Firebase if a device goes offline.
      */
-    fun buildKeyRequestId(deviceId: String, packageName: String): String {
-        val safeDev = sanitizeKey(deviceId).take(28)
-        val safePkg = sanitizeKey(packageName).take(35)
-        return "${safeDev}_${safePkg}"
-    }
-
-    suspend fun pushKeyRequest(
+    suspend fun cleanupStaleNodes(
         baseUrl: String,
         passcode: String,
-        keyRequest: KeyRequest
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        val reqId = sanitizeKey(keyRequest.id.ifBlank { buildKeyRequestId(keyRequest.deviceId, keyRequest.packageName) })
-        val url = buildEndpoint(baseUrl, passcode, "keyRequests/$reqId")
-            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
-        runCatching {
-            val payload = JSONObject()
-                .put("id", reqId)
-                .put("deviceId", keyRequest.deviceId)
-                .put("deviceName", keyRequest.deviceName)
-                .put("packageName", keyRequest.packageName)
-                .put("displayLabel", keyRequest.displayLabel)
-                .put("keyLink", keyRequest.keyLink.trim().take(1024))
-                .put("keyFilePath", keyRequest.keyFilePath.trim().take(512))
-                .put("keyStatus", keyRequest.keyStatus)
-                .put("updatedAtMs", keyRequest.updatedAtMs)
-            request("PUT", url, payload.toString())
-            Unit
+        maxAgeMs: Long = DEFAULT_STALE_NODE_TTL_MS
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        if (normalizeAndValidateBaseUrl(baseUrl) == null || sanitizeKey(passcode).length < 3) {
+            return@withContext Result.success(0)
         }
-    }
-
-    suspend fun fetchKeyRequests(
-        baseUrl: String,
-        passcode: String
-    ): Result<List<KeyRequest>> = withContext(Dispatchers.IO) {
-        val url = buildEndpoint(baseUrl, passcode, "keyRequests")
-            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
         runCatching {
-            val body = request("GET", url, null)
-            if (body.isBlank() || body == "null") return@runCatching emptyList()
-            val root = JSONObject(body)
-            val result = mutableListOf<KeyRequest>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                val obj = root.optJSONObject(key) ?: continue
-                val pkg = obj.optString("packageName", "").trim()
-                if (pkg.isEmpty()) continue
-                result.add(
-                    KeyRequest(
-                        id = obj.optString("id", key).ifBlank { key },
-                        deviceId = obj.optString("deviceId", ""),
-                        deviceName = obj.optString("deviceName", ""),
-                        packageName = pkg,
-                        displayLabel = obj.optString("displayLabel", pkg),
-                        keyLink = obj.optString("keyLink", ""),
-                        keyFilePath = obj.optString("keyFilePath", ""),
-                        keyStatus = obj.optString("keyStatus", KeyRequest.STATUS_NEED_KEY),
-                        updatedAtMs = obj.optLong("updatedAtMs", 0L)
-                    )
-                )
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            var deleted = 0
+
+            // Stale deliveries/{devId}/{entryId}
+            buildEndpoint(baseUrl, passcode, "deliveries")?.let { url ->
+                val body = request("GET", url, null)
+                if (body.isNotBlank() && body != "null") {
+                    val root = JSONObject(body)
+                    val devKeys = root.keys()
+                    while (devKeys.hasNext()) {
+                        val dev = devKeys.next()
+                        val entryMap = root.optJSONObject(dev) ?: continue
+                        val entryKeys = entryMap.keys()
+                        while (entryKeys.hasNext()) {
+                            val entryKey = entryKeys.next()
+                            val ts = entryMap.optJSONObject(entryKey)?.optLong("updatedAtMs", 0L) ?: 0L
+                            if (ts in 1 until cutoff) {
+                                deleteDelivery(baseUrl, passcode, dev, entryKey)
+                                deleted++
+                            }
+                        }
+                    }
+                }
             }
-            result.sortedByDescending { it.updatedAtMs }
+
+            deleted
         }
     }
 
-    suspend fun deleteKeyRequest(
-        baseUrl: String,
-        passcode: String,
-        requestId: String
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        val safeReqId = sanitizeKey(requestId)
-        val url = buildEndpoint(baseUrl, passcode, "keyRequests/$safeReqId")
-            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
-        runCatching {
-            request("DELETE", url, null)
-            Unit
-        }
-    }
-
-    suspend fun pushKeyReply(
-        baseUrl: String,
-        passcode: String,
-        reply: KeyReply
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        val safeDev = sanitizeKey(reply.deviceId)
-        val safePkg = sanitizeKey(reply.packageName)
-        val url = buildEndpoint(baseUrl, passcode, "keyReplies/$safeDev/$safePkg")
-            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
-        runCatching {
-            val payload = JSONObject()
-                .put("deviceId", reply.deviceId)
-                .put("packageName", reply.packageName)
-                .put("keyValue", reply.keyValue)
-                .put("targetPath", reply.targetPath)
-                .put("createdAtMs", reply.createdAtMs)
-            request("PUT", url, payload.toString())
-            Unit
-        }
-    }
-
-    suspend fun fetchKeyRepliesForDevice(
-        baseUrl: String,
-        passcode: String,
-        deviceId: String
-    ): Result<List<KeyReply>> = withContext(Dispatchers.IO) {
-        val safeDev = sanitizeKey(deviceId)
-        val url = buildEndpoint(baseUrl, passcode, "keyReplies/$safeDev")
-            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
-        runCatching {
-            val body = request("GET", url, null)
-            if (body.isBlank() || body == "null") return@runCatching emptyList()
-            val root = JSONObject(body)
-            val result = mutableListOf<KeyReply>()
-            val keys = root.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                val obj = root.optJSONObject(key) ?: continue
-                val pkg = obj.optString("packageName", "").trim()
-                val keyVal = obj.optString("keyValue", "").trim()
-                if (pkg.isEmpty() || keyVal.isEmpty()) continue
-                result.add(
-                    KeyReply(
-                        deviceId = obj.optString("deviceId", deviceId),
-                        packageName = pkg,
-                        keyValue = keyVal,
-                        targetPath = obj.optString("targetPath", ""),
-                        createdAtMs = obj.optLong("createdAtMs", 0L)
-                    )
-                )
-            }
-            result.sortedBy { it.createdAtMs }
-        }
-    }
-
-    suspend fun deleteKeyReply(
-        baseUrl: String,
-        passcode: String,
-        deviceId: String,
-        packageName: String
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        val safeDev = sanitizeKey(deviceId)
-        val safePkg = sanitizeKey(packageName)
-        val url = buildEndpoint(baseUrl, passcode, "keyReplies/$safeDev/$safePkg")
-            ?: return@withContext Result.failure(IllegalArgumentException("ยังไม่ได้ตั้งค่าการซิงก์ Firebase"))
-        runCatching {
-            request("DELETE", url, null)
-            Unit
-        }
-    }
-
-    private fun encodeVaultEntry(entry: VaultAccountEntry): JSONObject =
+    private fun encodeVaultEntry(entry: VaultAccountEntry, passcode: String): JSONObject =
         JSONObject()
             .put("id", entry.id)
             .put("username", entry.username)
-            .put("password", entry.password)
-            .put("cookie", entry.cookie)
+            .put("password", if (entry.password.isEmpty()) "" else CryptoVault.encryptForRoom(entry.password, passcode))
+            .put("cookie", if (entry.cookie.isEmpty()) "" else CryptoVault.encryptForRoom(entry.cookie, passcode))
             .put("category", entry.category.key)
             .put("assignedDevice", entry.assignedDevice)
             .put("assignedPackage", entry.assignedPackage)

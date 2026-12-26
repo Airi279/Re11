@@ -705,7 +705,7 @@ private fun CookieLoginAndSaveDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("เปิดเกมทันทีหลัง Inject", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    Text("รี 1 ครั้งแล้วเข้าเกมใหม่ (เฉพาะคุกกี้ใหม่)", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                     Switch(
                         checked = launchAfter,
                         onCheckedChange = { launchAfter = it },

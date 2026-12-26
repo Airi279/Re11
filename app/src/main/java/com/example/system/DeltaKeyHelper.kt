@@ -75,30 +75,17 @@ object DeltaKeyHelper {
         "platoboost",
         "platorelay",
         "deltaexploits",
-        "delta-executor",
-        "deltaexecutor",
         "gateway.platoboost",
         "auth.platoboost",
         "lootlabs",
         "loot-link",
-        "lootlink",
         "lootdest",
         "lootlinks",
         "linkvertise",
-        "link-hub",
-        "link-center",
-        "link-to",
-        "direct-link",
         "work.ink",
         "rekonise",
         "boost.ink",
-        "sub2unlock",
-        "bstlar",
-        "keyrblx",
-        "pandadevelopment",
-        "luarmor",
-        "ouo.io",
-        "shrinkme"
+        "sub2unlock"
     )
 
     private val BLOCKED_HOST_HINTS = listOf(
@@ -108,8 +95,6 @@ object DeltaKeyHelper {
         "discordapp.com",
         "roblox.com"
     )
-
-    private val SIMPLE_HTTP_HOST_REGEX = Regex("""^https?://([^/\s?#]+)""", RegexOption.IGNORE_CASE)
 
     /**
      * Validates a user-supplied Delta key string (single-line printable ASCII, no control chars).
@@ -121,51 +106,18 @@ object DeltaKeyHelper {
     }
 
     /**
-     * Normalizes a single candidate URL string while tolerating unencoded query characters.
-     */
-    private fun normalizeHttpUrl(candidate: String): String? {
-        val cleaned = candidate.trim().trimEnd('.', ',', ';', ')', '}', ']')
-        if (cleaned.isEmpty()) return null
-        val parsed = runCatching {
-            val uri = URI(cleaned)
-            val scheme = uri.scheme?.lowercase() ?: return@runCatching null
-            if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) return@runCatching null
-            cleaned.take(1024)
-        }.getOrNull()
-        if (parsed != null) return parsed
-
-        // Fallback when raw link contains unencoded characters (e.g. | or ^ in query params)
-        val host = SIMPLE_HTTP_HOST_REGEX.find(cleaned)?.groupValues?.getOrNull(1)?.substringAfterLast('@')?.substringBefore(':')
-        return if (!host.isNullOrBlank() && host.contains('.')) cleaned.take(1024) else null
-    }
-
-    /**
-     * Extracts all valid http/https URLs from arbitrary text.
-     */
-    fun extractAllHttpUrls(rawText: String): List<String> =
-        URL_REGEX.findAll(rawText.trim())
-            .mapNotNull { normalizeHttpUrl(it.value) }
-            .distinct()
-            .toList()
-
-    /**
-     * Extracts the best valid http/https URL from arbitrary clipboard text,
-     * preferring allowlisted key-system URLs when multiple links are present.
+     * Extracts the first valid http/https URL from arbitrary clipboard text.
      */
     fun extractHttpUrl(rawText: String): String? {
-        val urls = extractAllHttpUrls(rawText)
-        if (urls.isEmpty()) return null
-        return urls.firstOrNull { isLikelyKeySystemUrl(it) } ?: urls.first()
-    }
-
-    private fun extractHostLower(url: String): String {
-        val fromUri = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
-        if (fromUri.isNotBlank()) return fromUri
-        return SIMPLE_HTTP_HOST_REGEX.find(url)?.groupValues?.getOrNull(1)
-            ?.substringAfterLast('@')
-            ?.substringBefore(':')
-            ?.lowercase()
-            .orEmpty()
+        val match = URL_REGEX.find(rawText.trim())?.value ?: return null
+        val cleaned = match.trimEnd('.', ',', ';', ')')
+        return runCatching {
+            val uri = URI(cleaned)
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            if (uri.host.isNullOrBlank()) return null
+            cleaned.take(1024)
+        }.getOrNull()
     }
 
     /**
@@ -173,9 +125,8 @@ object DeltaKeyHelper {
      * webhooks, VIP links, or unrelated personal URLs are never uploaded.
      */
     fun isLikelyKeySystemUrl(rawText: String): Boolean {
-        val urls = extractAllHttpUrls(rawText)
-        val url = urls.firstOrNull() ?: return false
-        val host = extractHostLower(url)
+        val url = extractHttpUrl(rawText) ?: return false
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
         if (host.isBlank()) return false
         if (BLOCKED_HOST_HINTS.any { host == it || host.endsWith(".$it") || host.contains(it) }) {
             return false
@@ -195,18 +146,18 @@ object DeltaKeyHelper {
     }
 
     /**
-     * Scans recent logcat entries (main + system buffers, last ~1500 lines) via Root for a Delta
-     * key-system URL fired by an ACTION_VIEW / browser launch intent. Returns the most recent allowlisted URL.
+     * Scans recent logcat entries (last ~300 lines) via Root for a Delta key-system URL
+     * fired by an ACTION_VIEW / browser launch intent. Returns the most recent allowlisted URL.
      */
     suspend fun sniffRecentKeyLinkFromLogcat(): String? = withContext(Dispatchers.IO) {
-        val cmd = "logcat -d -b main,system -t 1500 2>/dev/null | grep -iE 'action\\.VIEW|dat=https?://|platoboost|platorelay|lootlabs|loot-link|lootlink|lootdest|linkvertise|work\\.ink|deltaexploits|delta-executor|keyrblx|pandadevelopment|luarmor' | tail -n 60"
+        val cmd = "logcat -d -t 300 2>/dev/null | grep -iE 'action\\.VIEW|dat=https?://|platoboost|platorelay|lootlabs|loot-link|lootdest|linkvertise|work\\.ink|deltaexploits' | tail -n 30"
         val res = RootHelper.runSuCommand(cmd, timeoutSec = 6L)
         if (res.exitCode != 0 || res.output.isBlank()) return@withContext null
 
         val lines = res.output.lineSequence().toList().asReversed()
         for (line in lines) {
-            val candidates = extractAllHttpUrls(line)
-            for (candidate in candidates) {
+            val matches = URL_REGEX.findAll(line).map { it.value.trimEnd('.', ',', ';', ')') }
+            for (candidate in matches) {
                 if (isLikelyKeySystemUrl(candidate)) {
                     return@withContext candidate.take(1024)
                 }

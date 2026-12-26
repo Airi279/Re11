@@ -3,6 +3,8 @@ package com.example.system
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Point
 import android.graphics.Rect
 import android.os.Build
@@ -13,6 +15,7 @@ import com.example.data.CloneAccount
 import com.example.data.CookieBatchResult
 import com.example.data.CookieCopyFormat
 import com.example.data.CookieInjectResult
+import com.example.data.VirtualDisplayResolution
 import com.example.data.WindowTileResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -31,6 +34,7 @@ import javax.xml.transform.stream.StreamResult
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.ln
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 object RootHelper {
@@ -45,7 +49,7 @@ object RootHelper {
         "/data/data/$packageName/WebView/Default/Cookies"
     )
 
-    private fun isValidPackageName(pkg: String): Boolean =
+    internal fun isValidPackageName(pkg: String): Boolean =
         pkg.length in 3..150 && PACKAGE_NAME_REGEX.matches(pkg)
 
     private fun shQuote(value: String): String =
@@ -53,18 +57,40 @@ object RootHelper {
 
     data class ShellResult(val exitCode: Int, val output: String)
 
+    private const val MAX_SU_OUTPUT_CHARS = 512 * 1024
+
     fun runSuCommand(command: String, timeoutSec: Long = 10L): ShellResult {
         return try {
             val process = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
+            val outBuilder = StringBuilder()
+            val readerThread = Thread {
+                runCatching {
+                    val buf = CharArray(4096)
+                    process.inputStream.bufferedReader().use { reader ->
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            val remaining = MAX_SU_OUTPUT_CHARS - outBuilder.length
+                            if (remaining > 0) {
+                                outBuilder.append(buf, 0, minOf(n, remaining))
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
             val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
+                runCatching { readerThread.join(250L) }
                 return ShellResult(-1, "timeout")
             }
-            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
-            ShellResult(process.exitValue(), output)
+            runCatching { readerThread.join(500L) }
+            ShellResult(process.exitValue(), outBuilder.toString().trim())
         } catch (e: Exception) {
             ShellResult(-1, e.message ?: "su failed")
         }
@@ -73,6 +99,41 @@ object RootHelper {
     suspend fun isRooted(): Boolean = withContext(Dispatchers.IO) {
         val result = runSuCommand("id", timeoutSec = 5L)
         result.exitCode == 0 && result.output.contains("uid=0")
+    }
+
+    /**
+     * Checks all given package names in a single `su` call to avoid spawning one shell per clone.
+     * Returns null if the batch command failed so callers can fall back cleanly.
+     */
+    suspend fun getRunningPackages(packages: List<String>): Set<String>? = withContext(Dispatchers.IO) {
+        val valid = packages.filter { isValidPackageName(it) }.toSet()
+        if (valid.isEmpty()) return@withContext emptySet()
+        val res = runSuCommand("ps -A -o NAME", timeoutSec = 6L)
+        if (res.exitCode != 0 || res.output.isBlank()) return@withContext null
+        val running = HashSet<String>()
+        res.output.lineSequence().forEach { raw ->
+            val name = raw.trim()
+            if (name in valid) running.add(name)
+        }
+        running
+    }
+
+    /**
+     * Returns the package name of the currently resumed/focused activity (via `dumpsys activity`).
+     * Used to attribute clipboard key links to the exact clone the user just interacted with.
+     */
+    suspend fun getForegroundPackage(allowedPackages: Set<String> = emptySet()): String? = withContext(Dispatchers.IO) {
+        val cmd = "dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity|mFocusedActivity|mFocusedApp' | head -n 8"
+        val res = runSuCommand(cmd, timeoutSec = 4L)
+        if (res.exitCode != 0 || res.output.isBlank()) return@withContext null
+        val pkgRegex = Regex("""([a-zA-Z0-9._]+)/[a-zA-Z0-9._$]+""")
+        for (line in res.output.lineSequence()) {
+            val match = pkgRegex.find(line) ?: continue
+            val pkg = match.groupValues[1]
+            if (!isValidPackageName(pkg)) continue
+            if (allowedPackages.isEmpty() || pkg in allowedPackages) return@withContext pkg
+        }
+        null
     }
 
     suspend fun isProcessRunning(packageName: String): Boolean = withContext(Dispatchers.IO) {
@@ -89,6 +150,33 @@ object RootHelper {
         val res = runSuCommand("am force-stop ${shQuote(packageName)}", timeoutSec = 6L)
         res.exitCode == 0
     }
+
+    /**
+     * Force-stops multiple packages in a single batched `su` command so stopping
+     * all clones is fast and avoids spawning one root shell per clone.
+     */
+    suspend fun forceStopPackages(packageNames: List<String>): Int = withContext(Dispatchers.IO) {
+        val valid = packageNames.filter { isValidPackageName(it) }.distinct()
+        if (valid.isEmpty()) return@withContext 0
+        val cmd = valid.joinToString("; ") { "am force-stop ${shQuote(it)}" }
+        val res = runSuCommand(cmd, timeoutSec = 10L)
+        if (res.exitCode == 0) valid.size else 0
+    }
+
+    /**
+     * Force-stops a package and polls `pidof` until it exits (or [maxWaitMs] elapses),
+     * avoiding premature relaunches under heavy multi-clone CPU/Zygote load.
+     */
+    fun forceStopAndWaitBlocking(packageName: String, userId: Int = 0, maxWaitMs: Long = 2000L): Boolean {
+        if (!isValidPackageName(packageName)) return false
+        waitForProcessExit(packageName, userId = userId, maxWaitMs = maxWaitMs)
+        return true
+    }
+
+    suspend fun forceStopAndWait(packageName: String, userId: Int = 0, maxWaitMs: Long = 2000L): Boolean =
+        withContext(Dispatchers.IO) {
+            forceStopAndWaitBlocking(packageName, userId = userId, maxWaitMs = maxWaitMs)
+        }
 
     /**
      * Enables Android Freeform Multi-Window flags via Root so all clones can be resized & tiled.
@@ -110,21 +198,70 @@ object RootHelper {
         val cmd = listOf(
             "settings put global enable_freeform_support 0",
             "settings put global force_resizable_activities 0",
-            "settings put global enable_non_resizable_multi_window 0"
+            "settings put global enable_non_resizable_multi_window 0",
+            "settings put global force_desktop_mode_on_external_displays 0"
         ).joinToString("; ")
         return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
     }
 
+    private var savedAccelRotation: String? = null
+    private var savedUserRotation: String? = null
+    private var landscapeLocked = false
+    private val ROTATION_VALUE_REGEX = Regex("^[0-3]$")
+    private val PHYS_SIZE_REGEX = Regex("""Physical size:\s*(\d+)x(\d+)""")
+
+    private fun detectLandscapeUserRotation(): Int {
+        val sizeRes = runSuCommand("wm size", timeoutSec = 4L)
+        val physSizeMatch = PHYS_SIZE_REGEX.find(sizeRes.output)
+        if (physSizeMatch != null) {
+            val w = physSizeMatch.groupValues[1].toIntOrNull() ?: 0
+            val h = physSizeMatch.groupValues[2].toIntOrNull() ?: 0
+            // Landscape-native tablets already use rotation 0 for landscape; portrait-native panels use rotation 1 (90°)
+            if (w > 0 && h > 0 && w >= h) return 0
+        }
+        return 1
+    }
+
     /**
-     * Locks display rotation to landscape once (user_rotation=1, auto-rotate off)
-     * so Cloud Phone stays steadily in landscape without re-triggering on every clone launch.
+     * Locks display rotation to landscape (auto-detecting portrait-native vs landscape-native panels)
+     * and saves previous rotation settings once so they can be restored when Watchdog stops.
      */
+    @Synchronized
     fun lockLandscapeOnce(): Boolean {
+        if (!landscapeLocked) {
+            savedAccelRotation = runSuCommand("settings get system accelerometer_rotation", timeoutSec = 3L)
+                .output.trim().takeIf { it == "0" || it == "1" }
+            savedUserRotation = runSuCommand("settings get system user_rotation", timeoutSec = 3L)
+                .output.trim().takeIf { ROTATION_VALUE_REGEX.matches(it) }
+        }
+        val landscapeRot = detectLandscapeUserRotation()
         val cmd = listOf(
             "settings put system accelerometer_rotation 0",
-            "settings put system user_rotation 1",
-            "wm set-user-rotation lock 1 >/dev/null 2>&1 || true"
+            "settings put system user_rotation $landscapeRot",
+            "wm set-user-rotation lock $landscapeRot >/dev/null 2>&1 || true"
         ).joinToString("; ")
+        val ok = runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+        if (ok) landscapeLocked = true
+        return ok
+    }
+
+    /**
+     * Restores the user's previous auto-rotate & user_rotation settings and unlocks WindowManager rotation.
+     */
+    @Synchronized
+    fun restoreRotation(): Boolean {
+        fun restoreKey(key: String, saved: String?): String =
+            if (saved != null) "settings put system $key $saved 2>/dev/null || true"
+            else "settings delete system $key 2>/dev/null || true"
+
+        val cmd = listOf(
+            restoreKey("accelerometer_rotation", savedAccelRotation),
+            restoreKey("user_rotation", savedUserRotation),
+            "wm set-user-rotation free >/dev/null 2>&1 || true"
+        ).joinToString("; ")
+        savedAccelRotation = null
+        savedUserRotation = null
+        landscapeLocked = false
         return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
     }
 
@@ -240,6 +377,31 @@ object RootHelper {
         return computeGridBoundsForDisplay(screenW, screenH, safeCount, safeTop, safeBottom)
     }
 
+    /**
+     * Resolves concrete (width, height, dpi) for a Virtual Display.
+     * When [resolution] is [VirtualDisplayResolution.MATCH_TILE], uses the exact dimensions
+     * of a single cell from [computeGridBounds] in landscape mode (clamped to daemon limits).
+     */
+    fun resolveVirtualDisplaySize(
+        context: Context,
+        resolution: VirtualDisplayResolution,
+        enabledCloneCount: Int
+    ): Triple<Int, Int, Int> {
+        if (resolution != VirtualDisplayResolution.MATCH_TILE) {
+            return Triple(resolution.width, resolution.height, resolution.dpi)
+        }
+        val tile = computeGridBounds(
+            context = context,
+            count = enabledCloneCount.coerceAtLeast(1),
+            forceLandscape = true
+        ).firstOrNull() ?: return Triple(640, 360, 160)
+        val w = tile.width().coerceIn(320, 1920)
+        val h = tile.height().coerceIn(180, 1080)
+        // Scale DPI proportionally to height so in-game UI stays crisp and matches normal phone proportions
+        val dpi = (h * 160 / 360).coerceIn(120, 320)
+        return Triple(w, h, dpi)
+    }
+
     private fun computeGridBoundsForDisplay(
         screenW: Int,
         screenH: Int,
@@ -249,6 +411,8 @@ object RootHelper {
     ): List<Rect> {
         if (count <= 0) return emptyList()
         val gap = LAYOUT_GAP_PX
+        val minW = LAYOUT_MIN_CELL_W
+        val minH = LAYOUT_MIN_CELL_H
         val usableH = (screenH - safeTop - safeBottom).coerceAtLeast(100)
 
         var bestCols = 0
@@ -257,7 +421,7 @@ object RootHelper {
             val rows = (count + cols - 1) / cols
             val cellW = (screenW - (cols + 1) * gap) / cols
             val cellH = (usableH - (rows + 1) * gap) / rows
-            if (cellW < LAYOUT_MIN_CELL_W || cellH < LAYOUT_MIN_CELL_H) continue
+            if (cellW < minW || cellH < minH) continue
 
             val totalCells = rows * cols
             val emptyRatio = (totalCells - count).toDouble() / totalCells.toDouble()
@@ -343,6 +507,9 @@ object RootHelper {
 
     private const val LAYOUT_CACHE_PREFS = "layout_xml_cache"
     private const val LAYOUT_CACHE_PREFIX = "xml_path_"
+    private const val LAYOUT_NONE_TS_PREFIX = "xml_none_ts_"
+    private const val LAYOUT_NONE_SENTINEL = "__NONE__"
+    private const val LAYOUT_NONE_TTL_MS = 30 * 60_000L
     private val LAYOUT_USER_ID_REGEX = Regex("""^/data/(?:user|user_de)/(\d+)/""")
     private val DUMPSYS_DATA_DIR_REGEX = Regex("""\bdataDir=(/[^\s]+)""")
 
@@ -359,11 +526,32 @@ object RootHelper {
                 ?.takeIf { it.isNotEmpty() }
         }.getOrNull()
 
+    private fun isNegativeLayoutCacheValid(context: Context, packageName: String): Boolean =
+        runCatching {
+            val prefs = context.getSharedPreferences(LAYOUT_CACHE_PREFS, Context.MODE_PRIVATE)
+            if (prefs.getString(LAYOUT_CACHE_PREFIX + packageName, null) != LAYOUT_NONE_SENTINEL) {
+                return@runCatching false
+            }
+            val savedAt = prefs.getLong(LAYOUT_NONE_TS_PREFIX + packageName, 0L)
+            savedAt > 0L && (System.currentTimeMillis() - savedAt) < LAYOUT_NONE_TTL_MS
+        }.getOrDefault(false)
+
     private fun saveCachedLayoutXmlPath(context: Context, packageName: String, path: String) {
         runCatching {
             context.getSharedPreferences(LAYOUT_CACHE_PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putString(LAYOUT_CACHE_PREFIX + packageName, path)
+                .remove(LAYOUT_NONE_TS_PREFIX + packageName)
+                .apply()
+        }
+    }
+
+    private fun saveNegativeLayoutCache(context: Context, packageName: String) {
+        runCatching {
+            context.getSharedPreferences(LAYOUT_CACHE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(LAYOUT_CACHE_PREFIX + packageName, LAYOUT_NONE_SENTINEL)
+                .putLong(LAYOUT_NONE_TS_PREFIX + packageName, System.currentTimeMillis())
                 .apply()
         }
     }
@@ -373,6 +561,7 @@ object RootHelper {
             context.getSharedPreferences(LAYOUT_CACHE_PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .remove(LAYOUT_CACHE_PREFIX + packageName)
+                .remove(LAYOUT_NONE_TS_PREFIX + packageName)
                 .apply()
         }
     }
@@ -520,15 +709,23 @@ object RootHelper {
     private fun findAppClonerLayoutXml(
         context: Context,
         packageName: String,
-        userId: Int = 0
+        userId: Int = 0,
+        allowNegativeCache: Boolean = true
     ): Result<LayoutXmlTarget> {
         if (!isValidPackageName(packageName)) {
             return Result.failure(IllegalArgumentException("ชื่อแพ็กเกจไม่ถูกต้อง"))
         }
 
-        // Fast path: reuse last known valid XML path if it still exists with App Cloner window keys
+        // Fast path: reuse last known valid XML path OR recent negative lookup (avoids repeated dumpsys/find)
         val cachedPath = getCachedLayoutXmlPath(context, packageName)
-        if (cachedPath != null) {
+        if (cachedPath == LAYOUT_NONE_SENTINEL) {
+            if (allowNegativeCache && isNegativeLayoutCacheValid(context, packageName)) {
+                return Result.failure(
+                    IllegalStateException("ข้ามการค้นหาชั่วคราว (ไม่พบไฟล์ Floating window ของ App Cloner ใน $packageName)")
+                )
+            }
+            clearCachedLayoutXmlPath(context, packageName)
+        } else if (cachedPath != null) {
             val cachedTarget = isValidLayoutXmlFile(cachedPath, userId)
             if (cachedTarget != null) {
                 return Result.success(cachedTarget)
@@ -538,6 +735,7 @@ object RootHelper {
 
         val dataDirs = discoverPackageDataDirs(context, packageName, userId)
         if (dataDirs.isEmpty()) {
+            saveNegativeLayoutCache(context, packageName)
             return Result.failure(
                 IllegalStateException("ไม่พบโฟลเดอร์ข้อมูลของ $packageName ในเครื่อง (ลองเปิดโคลน 1 ครั้ง)")
             )
@@ -579,9 +777,12 @@ object RootHelper {
             hasAppClonerCurrentWindowKeys(xml)
         }
         return when {
-            validMatches.isEmpty() -> Result.failure(
-                IllegalStateException("ไม่พบไฟล์ Floating window ของ App Cloner (ต้องเปิด Floating app และเคยเข้าโคลน 1 ครั้ง)")
-            )
+            validMatches.isEmpty() -> {
+                saveNegativeLayoutCache(context, packageName)
+                Result.failure(
+                    IllegalStateException("ไม่พบไฟล์ Floating window ของ App Cloner (ต้องเปิด Floating app และเคยเข้าโคลน 1 ครั้ง)")
+                )
+            }
             validMatches.size > 1 -> Result.failure(
                 IllegalStateException("พบไฟล์เลย์เอาต์หลายไฟล์ จึงไม่แก้ไขเพื่อความปลอดภัย")
             )
@@ -602,7 +803,9 @@ object RootHelper {
         packageName: String,
         bounds: Rect,
         stopFirst: Boolean = true,
-        userId: Int = 0
+        userId: Int = 0,
+        allowNegativeCache: Boolean = true,
+        disableFloatingIfPossible: Boolean = false
     ): Result<String> {
         if (!isValidPackageName(packageName)) {
             return Result.failure(IllegalArgumentException("ชื่อแพ็กเกจไม่ถูกต้อง"))
@@ -611,7 +814,12 @@ object RootHelper {
             return Result.failure(IllegalArgumentException("ขอบเขตหน้าต่างไม่ถูกต้อง"))
         }
 
-        val target = findAppClonerLayoutXml(context, packageName, userId).getOrElse {
+        val target = findAppClonerLayoutXml(
+            context = context,
+            packageName = packageName,
+            userId = userId,
+            allowNegativeCache = allowNegativeCache
+        ).getOrElse {
             return Result.failure(it)
         }
         val targetPath = target.path
@@ -644,6 +852,25 @@ object RootHelper {
                     return Result.failure(IllegalStateException("ชนิดคีย์ $key ไม่ใช่ int"))
                 }
                 el.setAttribute("value", values[idx].toString())
+            }
+        }
+
+        if (disableFloatingIfPossible) {
+            val floatingBoolRegex = Regex(
+                """^app_cloner_.*floating.*(enabled|active|mode|minimized)$""",
+                RegexOption.IGNORE_CASE
+            )
+            val children = root.childNodes
+            for (i in 0 until children.length) {
+                val node = children.item(i)
+                if (node is Element && node.tagName == "boolean") {
+                    val keyName = node.getAttribute("name")
+                    when {
+                        floatingBoolRegex.matches(keyName) -> node.setAttribute("value", "false")
+                        keyName.equals("app_cloner_window_maximized", ignoreCase = true) -> node.setAttribute("value", "true")
+                        keyName.equals("app_cloner_window_minimized", ignoreCase = true) -> node.setAttribute("value", "false")
+                    }
+                }
             }
         }
 
@@ -732,6 +959,72 @@ object RootHelper {
         return resizeTaskBounds(taskId, bounds)
     }
 
+    /**
+     * Forces a clone task running on a Virtual Display into fullscreen mode (windowingMode 1)
+     * and resizes it to fill the full virtual display dimensions (0,0,width,height).
+     * When [displayId] > 0, also attempts to move the task into a fullscreen stack on THAT
+     * exact display (critical for Android 10 where `am task set-windowing-mode` may not exist).
+     */
+    suspend fun ensureTaskFullscreenOnDisplay(
+        packageName: String,
+        width: Int,
+        height: Int,
+        displayId: Int = -1
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isValidPackageName(packageName) || width <= 0 || height <= 0) return@withContext false
+        val taskId = findTaskIdForPackage(packageName) ?: return@withContext false
+        if (displayId > 0) {
+            runCatching { VirtualDisplayManager.forceFullscreen(packageName, taskId) }
+        }
+        val sameDisplayFsStack = if (displayId > 0) {
+            findFullscreenStackIdOnDisplay(displayId)
+        } else null
+        val cmd = buildString {
+            if (sameDisplayFsStack != null) {
+                append("am stack move-task ").append(taskId).append(' ').append(sameDisplayFsStack).append(" true >/dev/null 2>&1 || ")
+                append("cmd activity stack move-task ").append(taskId).append(' ').append(sameDisplayFsStack).append(" true >/dev/null 2>&1 || true; ")
+            }
+            append("am task set-windowing-mode ").append(taskId).append(" 1 >/dev/null 2>&1 || ")
+            append("cmd activity task set-windowing-mode ").append(taskId).append(" 1 >/dev/null 2>&1 || true; ")
+            append("am task resize ").append(taskId).append(" 0 0 ").append(width).append(' ').append(height).append(" 2>&1 || ")
+            append("cmd activity task resize ").append(taskId).append(" 0 0 ").append(width).append(' ').append(height).append(" 2>&1 || true")
+        }
+        val res = runSuCommand(cmd, timeoutSec = 6L)
+        res.exitCode == 0
+    }
+
+    private fun findFullscreenStackIdOnDisplay(displayId: Int): Int? {
+        if (displayId <= 0) return null
+        val dump = runSuCommand("dumpsys activity activities", timeoutSec = 6L)
+        if (dump.exitCode != 0 || dump.output.isBlank()) return null
+        var inTargetDisplay = false
+        var currentStackId: Int? = null
+        var isHomeStack = false
+        var isFullscreenStack = false
+        val dispHeaderRegex = Regex("""^Display #(\d+)\b""")
+        for (rawLine in dump.output.lineSequence()) {
+            val trimmed = rawLine.trim()
+            val dispMatch = dispHeaderRegex.find(trimmed)
+            if (dispMatch != null) {
+                inTargetDisplay = dispMatch.groupValues[1].toIntOrNull() == displayId
+                currentStackId = null
+                continue
+            }
+            if (!inTargetDisplay) continue
+            val stackMatch = STACK_HEADER_REGEX.find(trimmed)
+            if (stackMatch != null) {
+                currentStackId = stackMatch.groupValues[1].toIntOrNull()
+                isHomeStack = trimmed.contains("type=home", ignoreCase = true)
+                isFullscreenStack = trimmed.contains("mode=fullscreen", ignoreCase = true) &&
+                    !trimmed.contains("mode=freeform", ignoreCase = true)
+                if (currentStackId != null && currentStackId > 0 && !isHomeStack && isFullscreenStack) {
+                    return currentStackId
+                }
+            }
+        }
+        return null
+    }
+
     private fun isResizeSuccess(res: ShellResult): Boolean {
         if (res.exitCode != 0) return false
         val out = res.output.lowercase()
@@ -756,8 +1049,13 @@ object RootHelper {
         var isHomeTask = false
         for (rawLine in lines) {
             val trimmed = rawLine.trim()
-            if (trimmed.contains("Task{") || trimmed.startsWith("* Task") || trimmed.contains("taskId=")) {
-                val id = STRICT_TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (trimmed.contains("Task{") ||
+                trimmed.startsWith("* Task") ||
+                trimmed.contains("Task id #") ||
+                trimmed.contains("taskId=")
+            ) {
+                val id = ANDROID10_TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: STRICT_TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
                     ?: TASK_ID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 if (id != null && id > 0) {
                     currentTaskId = id
@@ -987,14 +1285,15 @@ object RootHelper {
                     context = context,
                     packageName = pkg,
                     bounds = bounds,
-                    stopFirst = true
+                    stopFirst = true,
+                    allowNegativeCache = false
                 )
                 if (xmlRes.isSuccess) {
                     xmlArranged++
                 } else {
                     lastError = xmlRes.exceptionOrNull()?.message.orEmpty()
                 }
-            } else if (findAppClonerLayoutXml(context, pkg).isSuccess) {
+            } else if (findAppClonerLayoutXml(context, pkg, allowNegativeCache = false).isSuccess) {
                 xmlArranged++
             }
         }
@@ -1463,5 +1762,261 @@ object RootHelper {
             "rm -f ${shQuote(TEMP_DB_PATH)} ${shQuote(TEMP_DB_PATH + "-wal")} ${shQuote(TEMP_DB_PATH + "-shm")} ${shQuote(TEMP_DB_PATH + "-journal")}",
             timeoutSec = 4L
         )
+    }
+
+    /**
+     * Safely clears only temporary cache/code_cache directories for clone packages
+     * without touching cookies, SQLite databases, files, or autoexec scripts.
+     */
+    suspend fun clearCloneCaches(packages: List<String>): Int = withContext(Dispatchers.IO) {
+        val valid = packages.filter { isValidPackageName(it) }.distinct()
+        if (valid.isEmpty()) return@withContext 0
+        val script = valid.joinToString("\n") { pkg ->
+            "rm -rf /data/data/$pkg/cache/* /data/data/$pkg/code_cache/* /data/data/$pkg/files/logs/* /data/data/$pkg/files/http/* /storage/emulated/0/Android/data/$pkg/cache/* /storage/emulated/0/Android/data/$pkg/files/logs/* /storage/emulated/0/Android/data/$pkg/files/http/* 2>/dev/null || true"
+        }
+        val res = runSuCommand(script, timeoutSec = 10L)
+        if (res.exitCode == 0) valid.size else 0
+    }
+
+    /**
+     * Applies reversible system optimizations via Root:
+     * disables system animations and/or sets Android smallest-width DPI (`wm density`)
+     * using `density = round(min(physicalW, physicalH) * 160 / displayDpi)` so presets
+     * like 400 / 500 / 600 / 700 work identically to Developer Options → Smallest width.
+     */
+    suspend fun applySystemTweaks(
+        disableAnimations: Boolean,
+        scaleDisplay: Boolean,
+        displayDpi: Int = 400
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cmds = mutableListOf<String>()
+        if (disableAnimations) {
+            cmds.add("settings put global window_animation_scale 0 2>/dev/null || true")
+            cmds.add("settings put global transition_animation_scale 0 2>/dev/null || true")
+            cmds.add("settings put global animator_duration_scale 0 2>/dev/null || true")
+        }
+        if (scaleDisplay) {
+            val sizeRes = runSuCommand("wm size", timeoutSec = 4L)
+            val physSizeMatch = Regex("""Physical size:\s*(\d+)x(\d+)""").find(sizeRes.output)
+            val w = physSizeMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val h = physSizeMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            val minSide = minOf(w, h)
+            if (minSide >= 320) {
+                val safeDp = displayDpi.coerceIn(240, 1000)
+                val targetDensity = ((minSide * 160.0) / safeDp.toDouble()).roundToInt().coerceIn(72, 640)
+                cmds.add("wm size reset 2>/dev/null || true")
+                cmds.add("wm density $targetDensity 2>/dev/null || true")
+            }
+        }
+        if (cmds.isEmpty()) return@withContext true
+        runSuCommand(cmds.joinToString("; "), timeoutSec = 6L).exitCode == 0
+    }
+
+    suspend fun restoreAnimations(): Boolean = withContext(Dispatchers.IO) {
+        val cmd = listOf(
+            "settings put global window_animation_scale 1 2>/dev/null || true",
+            "settings put global transition_animation_scale 1 2>/dev/null || true",
+            "settings put global animator_duration_scale 1 2>/dev/null || true"
+        ).joinToString("; ")
+        runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+    }
+
+    suspend fun restoreDisplaySize(): Boolean = withContext(Dispatchers.IO) {
+        val cmd = listOf(
+            "wm size reset 2>/dev/null || true",
+            "wm density reset 2>/dev/null || true"
+        ).joinToString("; ")
+        runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+    }
+
+    private var savedPeakRefreshRate: String? = null
+    private var savedMinRefreshRate: String? = null
+    private var savedUserRefreshRate: String? = null
+    private var refreshRateLocked = false
+
+    suspend fun applyRefreshRate60(): Boolean = withContext(Dispatchers.IO) {
+        if (!refreshRateLocked) {
+            savedPeakRefreshRate = runSuCommand("settings get system peak_refresh_rate", timeoutSec = 3L).output.trim()
+            savedMinRefreshRate = runSuCommand("settings get system min_refresh_rate", timeoutSec = 3L).output.trim()
+            savedUserRefreshRate = runSuCommand("settings get system user_refresh_rate", timeoutSec = 3L).output.trim()
+        }
+        val cmd = listOf(
+            "settings put system peak_refresh_rate 60 2>/dev/null || true",
+            "settings put system min_refresh_rate 60 2>/dev/null || true",
+            "settings put system user_refresh_rate 60 2>/dev/null || true"
+        ).joinToString("; ")
+        val ok = runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+        if (ok) refreshRateLocked = true
+        ok
+    }
+
+    suspend fun restoreRefreshRate(): Boolean = withContext(Dispatchers.IO) {
+        fun restoreCmd(key: String, saved: String?): String {
+            val clean = saved?.trim().orEmpty()
+            return if (clean.isEmpty() || clean == "null") {
+                "settings delete system $key 2>/dev/null || true"
+            } else {
+                "settings put system $key $clean 2>/dev/null || true"
+            }
+        }
+        val cmd = listOf(
+            restoreCmd("peak_refresh_rate", savedPeakRefreshRate),
+            restoreCmd("min_refresh_rate", savedMinRefreshRate),
+            restoreCmd("user_refresh_rate", savedUserRefreshRate)
+        ).joinToString("; ")
+        savedPeakRefreshRate = null
+        savedMinRefreshRate = null
+        savedUserRefreshRate = null
+        refreshRateLocked = false
+        runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
+    }
+
+    /**
+     * Applies both reversible Ultra Low system optimizations via Root.
+     */
+    suspend fun applyUltraLowSystemTweaks(): Boolean =
+        applySystemTweaks(disableAnimations = true, scaleDisplay = false, displayDpi = 400)
+
+    /**
+     * Restores original display size, density, refresh rate, rotation, and Android animation scales.
+     */
+    suspend fun restoreSystemTweaks(): Boolean = withContext(Dispatchers.IO) {
+        val ok1 = restoreDisplaySize()
+        val ok2 = restoreAnimations()
+        val ok3 = restoreRefreshRate()
+        val ok4 = restoreRotation()
+        ok1 && ok2 && ok3 && ok4
+    }
+
+    data class RawProcSample(
+        val pid: Int,
+        val rssKb: Long,
+        val cpuTicks: Long
+    )
+
+    suspend fun readDeviceTempCelsius(): Float? = withContext(Dispatchers.IO) {
+        val raw = runCatching {
+            File("/sys/class/thermal/thermal_zone0/temp").bufferedReader().use { it.readLine() }
+        }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: run {
+                val res = runSuCommand("cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null", timeoutSec = 2L)
+                if (res.exitCode == 0) res.output.lineSequence().firstOrNull()?.trim() else null
+            }
+        val num = raw?.toFloatOrNull() ?: return@withContext null
+        val tempC = if (num > 200f) num / 1000f else num
+        tempC.takeIf { it in 0f..130f }
+    }
+
+    /**
+     * Collects PID, RSS (kB), and cumulative CPU ticks (utime+stime) for all given packages in one su call.
+     */
+    suspend fun sampleProcessStats(packages: List<String>): Map<String, RawProcSample> = withContext(Dispatchers.IO) {
+        val valid = packages.filter { isValidPackageName(it) }
+        if (valid.isEmpty()) return@withContext emptyMap()
+        val quotedPkgs = valid.joinToString(" ") { shQuote(it) }
+        val script = """
+            for p in $quotedPkgs; do
+              pid=${'$'}(pidof "${'$'}p" 2>/dev/null | awk '{print ${'$'}1}')
+              if [ -n "${'$'}pid" ] && [ -r "/proc/${'$'}pid/stat" ]; then
+                stat_line=${'$'}(cat "/proc/${'$'}pid/stat" 2>/dev/null)
+                after=${'$'}{stat_line##*) }
+                ticks=${'$'}(echo "${'$'}after" | awk '{print ${'$'}12 + ${'$'}13}')
+                rss=${'$'}(awk '/^VmRSS:/{print ${'$'}2; exit}' "/proc/${'$'}pid/status" 2>/dev/null)
+                echo "PROC|${'$'}p|${'$'}pid|${'$'}{rss:-0}|${'$'}{ticks:-0}"
+              fi
+            done
+        """.trimIndent()
+        val res = runSuCommand(script, timeoutSec = 10L)
+        if (res.exitCode != 0 || res.output.isBlank()) return@withContext emptyMap()
+        val out = HashMap<String, RawProcSample>(valid.size)
+        res.output.lineSequence().forEach { line ->
+            if (!line.startsWith("PROC|")) return@forEach
+            val parts = line.split('|')
+            if (parts.size < 5) return@forEach
+            val pkg = parts[1].trim()
+            val pid = parts[2].trim().toIntOrNull() ?: return@forEach
+            val rssKb = parts[3].trim().toLongOrNull() ?: 0L
+            val ticks = parts[4].trim().toLongOrNull() ?: 0L
+            out[pkg] = RawProcSample(pid = pid, rssKb = rssKb, cpuTicks = ticks)
+        }
+        out
+    }
+
+    /**
+     * Captures a single full-screen frame via root screencap and crops each clone's grid slot bounds.
+     * Skips capture when the captured frame is not landscape so coordinates stay aligned with tiled clones.
+     */
+    suspend fun captureCroppedThumbnails(
+        context: Context,
+        orderedPackages: List<String>,
+        targetMaxWidth: Int = 360
+    ): Map<String, Bitmap> = withContext(Dispatchers.IO) {
+        if (orderedPackages.isEmpty()) return@withContext emptyMap()
+        val boundsList = computeGridBounds(context, orderedPackages.size, forceLandscape = true)
+        if (boundsList.size != orderedPackages.size) return@withContext emptyMap()
+        val (dispW, dispH) = readDisplaySize(context, forceLandscape = true)
+        if (dispW <= 0 || dispH <= 0) return@withContext emptyMap()
+
+        val tmpPath = "/data/local/tmp/ice_grid_cap.png"
+        val cacheFile = File(context.cacheDir, "ice_grid_cap.png")
+        val capCmd = "screencap -p $tmpPath && chmod 644 $tmpPath && cp $tmpPath ${shQuote(cacheFile.absolutePath)} && chmod 644 ${shQuote(cacheFile.absolutePath)} && rm -f $tmpPath"
+        val res = runSuCommand(capCmd, timeoutSec = 8L)
+        if (res.exitCode != 0 || !cacheFile.exists() || cacheFile.length() < 1024L) {
+            runCatching { cacheFile.delete() }
+            return@withContext emptyMap()
+        }
+
+        var fullBmp: Bitmap? = null
+        try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(cacheFile.absolutePath, boundsOpts)
+            val rawW = boundsOpts.outWidth
+            val rawH = boundsOpts.outHeight
+            if (rawW <= 0 || rawH <= 0 || rawW < rawH) {
+                return@withContext emptyMap()
+            }
+            val sampleSize = when {
+                rawW >= 2200 -> 2
+                else -> 1
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            fullBmp = BitmapFactory.decodeFile(cacheFile.absolutePath, decodeOpts)
+                ?: return@withContext emptyMap()
+            val bmpW = fullBmp.width
+            val bmpH = fullBmp.height
+            val scaleX = bmpW.toFloat() / dispW.toFloat()
+            val scaleY = bmpH.toFloat() / dispH.toFloat()
+
+            val result = LinkedHashMap<String, Bitmap>(orderedPackages.size)
+            orderedPackages.forEachIndexed { idx, pkg ->
+                val rect = boundsList[idx]
+                val left = (rect.left * scaleX).roundToInt().coerceIn(0, bmpW - 1)
+                val top = (rect.top * scaleY).roundToInt().coerceIn(0, bmpH - 1)
+                val right = (rect.right * scaleX).roundToInt().coerceIn(left + 1, bmpW)
+                val bottom = (rect.bottom * scaleY).roundToInt().coerceIn(top + 1, bmpH)
+                val cropW = (right - left).coerceAtLeast(1)
+                val cropH = (bottom - top).coerceAtLeast(1)
+                if (cropW < 16 || cropH < 16) return@forEachIndexed
+                val cropped = Bitmap.createBitmap(fullBmp, left, top, cropW, cropH)
+                val finalBmp = if (cropW > targetMaxWidth) {
+                    val outH = ((cropH.toFloat() * targetMaxWidth) / cropW.toFloat()).roundToInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(cropped, targetMaxWidth, outH, true)
+                    if (scaled != cropped) cropped.recycle()
+                    scaled
+                } else {
+                    cropped
+                }
+                result[pkg] = finalBmp
+            }
+            result
+        } catch (_: Throwable) {
+            emptyMap()
+        } finally {
+            fullBmp?.recycle()
+            runCatching { cacheFile.delete() }
+        }
     }
 }

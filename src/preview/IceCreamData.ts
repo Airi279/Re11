@@ -1,7 +1,6 @@
 export type CloneStatus =
   | 'IN_GAME'
   | 'WAITING'
-  | 'KEY_REQUIRED'
   | 'NEED_VERIFY'
   | 'DISCONNECTED';
 
@@ -22,6 +21,9 @@ export interface PreviewClone {
   lastSignalSec: number | null;
   rejoinCount: number;
   hasCookie: boolean;
+  userId?: string;
+  cpuPercent?: number;
+  ramMb?: number;
 }
 
 export interface PreviewLog {
@@ -60,18 +62,24 @@ export const INITIAL_CLONES: PreviewClone[] = [
     lastSignalSec: 3,
     rejoinCount: 0,
     hasCookie: true,
+    userId: '4459551102',
+    cpuPercent: 43.7,
+    ramMb: 487,
   },
   {
     packageName: 'com.roblox.clien2',
     displayLabel: 'Clone #2',
-    username: 'WaffleKey02',
+    username: 'WaffleAlt02',
     placeId: '2753915549',
     enabled: true,
     selectedForBatch: true,
-    status: 'KEY_REQUIRED',
+    status: 'WAITING',
     lastSignalSec: 22,
     rejoinCount: 1,
     hasCookie: true,
+    userId: '6050739717',
+    cpuPercent: 36.0,
+    ramMb: 554,
   },
   {
     packageName: 'com.roblox.clien3',
@@ -84,6 +92,9 @@ export const INITIAL_CLONES: PreviewClone[] = [
     lastSignalSec: 118,
     rejoinCount: 2,
     hasCookie: true,
+    userId: '9267302448',
+    cpuPercent: 0,
+    ramMb: 0,
   },
 ];
 

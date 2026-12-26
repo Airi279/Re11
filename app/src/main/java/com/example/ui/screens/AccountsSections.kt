@@ -345,7 +345,7 @@ internal fun CookieLoginSectionCard(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = "เปิดเกมอัตโนมัติหลังล็อกอินสำเร็จ",
+                text = "รี 1 ครั้งแล้วเข้าเกมใหม่ (เฉพาะจอที่ใส่คุกกี้ใหม่)",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )

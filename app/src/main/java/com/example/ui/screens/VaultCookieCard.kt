@@ -46,6 +46,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -588,8 +589,21 @@ private fun VaultEntryRow(
                     }
 
                     VaultCategory.FARMING -> {
+                        var isSendingLogout by remember(entry.id) { mutableStateOf(false) }
+                        LaunchedEffect(isSendingLogout) {
+                            if (isSendingLogout) {
+                                kotlinx.coroutines.delay(4_000L)
+                                isSendingLogout = false
+                            }
+                        }
                         FilledTonalButton(
-                            onClick = onRemoteLogout,
+                            onClick = {
+                                if (!isSendingLogout) {
+                                    isSendingLogout = true
+                                    onRemoteLogout()
+                                }
+                            },
+                            enabled = !isSendingLogout,
                             shape = RoundedCornerShape(50),
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = CrimsonContainer,
@@ -605,7 +619,7 @@ private fun VaultEntryRow(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("สั่งออก / ล็อกเอาต์", maxLines = 1)
+                            Text(if (isSendingLogout) "กำลังออก..." else "สั่งออก / ล็อกเอาต์", maxLines = 1)
                         }
                     }
 

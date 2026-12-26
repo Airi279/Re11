@@ -25,6 +25,7 @@ import java.net.Socket
 class LocalHeartbeatServer(
     private val port: Int = DEFAULT_PORT,
     private val onHeartbeat: (HeartbeatPayload) -> Unit,
+    private val onDisconnect: (HeartbeatPayload) -> Unit = {},
     private val onLog: (String, Boolean) -> Unit
 ) {
     companion object {
@@ -153,6 +154,32 @@ class LocalHeartbeatServer(
                         }
                     }
 
+                    method == "GET" && path == "/disconnect" -> {
+                        val payload = parseHeartbeatQuery(queryString)
+                        if (payload != null) {
+                            onDisconnect(payload)
+                            writeResponse(output, 200, "OK", """{"ok":true}""")
+                        } else {
+                            writeResponse(output, 400, "Bad Request", """{"ok":false,"error":"invalid_query"}""")
+                        }
+                    }
+
+                    method == "POST" && path == "/disconnect" -> {
+                        val bodyBytes = if (isChunked) {
+                            readChunkedBytes(input, MAX_BODY_BYTES)
+                        } else {
+                            readFixedBytes(input, contentLength)
+                        }
+                        val bodyText = bodyBytes.toString(Charsets.UTF_8).trim()
+                        val payload = parseHeartbeatJson(bodyText)
+                        if (payload != null) {
+                            onDisconnect(payload)
+                            writeResponse(output, 200, "OK", """{"ok":true}""")
+                        } else {
+                            writeResponse(output, 400, "Bad Request", """{"ok":false,"error":"invalid_json"}""")
+                        }
+                    }
+
                     else -> {
                         writeResponse(output, 404, "Not Found", """{"ok":false,"error":"not_found"}""")
                     }
@@ -191,10 +218,14 @@ class LocalHeartbeatServer(
         if (raw.isEmpty()) return null
         return runCatching {
             val json = JSONObject(raw)
+            val pkg = json.optString("packageName", "").trim()
+            val username = json.optString("username", "").trim()
+            val userId = json.optString("userId", "").trim()
+            if (pkg.isBlank() && username.isBlank() && userId.isBlank()) return null
             HeartbeatPayload(
-                packageName = json.optString("packageName", "").trim(),
-                username = json.optString("username", "").trim(),
-                userId = json.optString("userId", "").trim(),
+                packageName = pkg,
+                username = username,
+                userId = userId,
                 placeId = json.optString("placeId", "").trim(),
                 jobId = json.optString("jobId", "").trim(),
                 receivedAtMs = System.currentTimeMillis()

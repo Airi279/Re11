@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -78,12 +80,13 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.AutoexecFolderInfo
 import com.example.data.CheckMethod
+import kotlin.math.abs
 import com.example.data.CloneAccount
 import com.example.data.DeviceMode
+import com.example.data.VirtualDisplayResolution
 import com.example.data.WatchdogSettings
 import com.example.system.AutoexecInstaller
 import com.example.ui.components.CaramelPillButton
-import com.example.ui.components.FolderInspectorDialog
 import com.example.ui.components.MeltingChocolateDripHeader
 import com.example.ui.components.SundaeCard
 import com.example.ui.theme.AmberContainer
@@ -118,7 +121,13 @@ fun SettingsScreen(
     onLaunchDelayChange: (Int) -> Unit,
     onCheckMethodChange: (CheckMethod) -> Unit,
     onEnableOverlayChange: (Boolean) -> Unit,
+    onUltraLowModeChange: (Boolean) -> Unit = {},
+    onUpdateResourceOption: (String, Boolean) -> Unit = { _, _ -> },
+    onFpsCapValueChange: (Int) -> Unit = {},
+    onDisplayDpiChange: (Int) -> Unit = {},
+    onResetDisplaySize: () -> Unit = {},
     onAutoTileWindowsChange: (Boolean) -> Unit,
+    onVirtualDisplayResolutionChange: (VirtualDisplayResolution) -> Unit = {},
     onAutoLowGraphicsChange: (Boolean) -> Unit,
     onAutoMuteAudioChange: (Boolean) -> Unit,
     onCustomScriptChange: (String) -> Unit,
@@ -142,9 +151,11 @@ fun SettingsScreen(
 ) {
     var showAddPathDialog by remember { mutableStateOf(false) }
     var showLuaPreviewDialog by remember { mutableStateOf(false) }
-    var showFolderInspector by remember { mutableStateOf(false) }
     var customScriptDraft by remember(settings.customUserScript) {
         mutableStateOf(settings.customUserScript)
+    }
+    var fpsDraft by remember(settings.optFpsCapValue) {
+        mutableStateOf(settings.optFpsCapValue.toString())
     }
     var mapSelectedPackages by remember { mutableStateOf(setOf<String>()) }
     val allPkgSet = remember(accounts) { accounts.map { it.packageName }.toSet() }
@@ -465,28 +476,6 @@ fun SettingsScreen(
                         )
                     }
 
-                    OutlinedButton(
-                        onClick = { showFolderInspector = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("folder_inspector_button"),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, WaffleBorder.copy(alpha = 0.6f))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.FolderOpen,
-                            contentDescription = null,
-                            tint = AmberWarning,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "ส่องโครงสร้างโฟลเดอร์ (คัดลอกรายงานได้)",
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-
                     // Active Executor Folder List ONLY (hide unused executors)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -614,84 +603,385 @@ fun SettingsScreen(
                     title = "แถบสถานะลอย & จัดเรียงหน้าต่าง",
                     accent = EmeraldPrimary
                 ) {
-                    ToggleOptionRow(
-                        title = "แสดงแถบสถานะลอยล่างจอ (ลากหลบได้)",
-                        subtitle = "โชว์จุดสีเขียว สถานะที่กำลังเช็ก และเวลาแบบเรียลไทม์บนทุกจอเกม",
-                        checked = settings.enableOverlay,
-                        onCheckedChange = onEnableOverlayChange,
-                        testTag = "toggle_overlay_switch"
-                    )
-                    if (!hasOverlayPermission) {
-                        OutlinedButton(
-                            onClick = onRequestOverlayPermission,
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = SurfaceSlateHigh.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, OutlineSubtle.copy(alpha = 0.6f))
+                    ) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("grant_overlay_button"),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.7f))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = stringResource(R.string.btn_grant_overlay),
-                                color = AmberWarning
+                            ToggleOptionRow(
+                                title = "แสดงแถบสถานะลอยล่างจอ (ลากหลบได้)",
+                                subtitle = "โชว์แถบ CPU/RAM % ด้านบน พร้อมจุดสีเขียว สถานะที่กำลังเช็ก และเวลาแบบเรียลไทม์บนทุกจอเกม",
+                                checked = settings.enableOverlay,
+                                onCheckedChange = onEnableOverlayChange,
+                                testTag = "toggle_overlay_switch"
+                            )
+                            if (!hasOverlayPermission) {
+                                OutlinedButton(
+                                    onClick = onRequestOverlayPermission,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("grant_overlay_button"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.7f))
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.btn_grant_overlay),
+                                        color = AmberWarning
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "จัดขนาด & เรียงหน้าต่างทุกจออัตโนมัติ",
+                                subtitle = "เปิดโหมด Freeform ผ่าน Root และจัดเรียงจอเกมเป็นตารางพอดีจอเมื่อกดเปิด",
+                                checked = settings.autoTileWindows,
+                                onCheckedChange = onAutoTileWindowsChange,
+                                testTag = "toggle_auto_tile_switch"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "ความละเอียดจอเสมือน (Virtual Display)",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "เลือกขนาดจอเสมือน — เท่าเรียงจอ (พอดี 1 ช่องเหมือนตอนเรียงจอปกติ) หรือเลือกขนาดคงที่ (กด Start หรือ Rejoin เพื่อเริ่มใช้)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    VirtualDisplayResolution.entries.chunked(2).forEach { rowPresets ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            rowPresets.forEach { preset ->
+                                                val selected = settings.virtualDisplayResolution == preset
+                                                Surface(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = if (selected) EmeraldContainer else SurfaceSlateHigh,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (selected) EmeraldPrimary.copy(alpha = 0.7f) else WaffleBorder.copy(alpha = 0.4f)
+                                                    ),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(48.dp)
+                                                        .clickable { onVirtualDisplayResolutionChange(preset) }
+                                                        .testTag("vd_res_${preset.key}")
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.fillMaxSize(),
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        verticalArrangement = Arrangement.Center
+                                                    ) {
+                                                        Text(
+                                                            text = preset.label,
+                                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                                fontFamily = MonoFontFamily,
+                                                                fontWeight = FontWeight.Bold
+                                                            ),
+                                                            color = if (selected) EmeraldPrimary else TextPrimary,
+                                                            maxLines = 1
+                                                        )
+                                                        Text(
+                                                            text = preset.hint,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = if (selected) EmeraldPrimary.copy(alpha = 0.9f) else TextMuted,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (rowPresets.size == 1) {
+                                                Spacer(modifier = Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "กราฟิกต่ำสุดอัตโนมัติ (Quality Level 1)",
+                                subtitle = "ปรับค่าใน GlobalBasicSettings_13.xml และปิดเงา/เอฟเฟกต์ผ่านสคริปต์ Lua",
+                                checked = settings.autoLowGraphics,
+                                onCheckedChange = onAutoLowGraphicsChange,
+                                testTag = "toggle_low_graphics_switch"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ปิดเสียงเกมอัตโนมัติ (Mute Audio)",
+                                subtitle = "ตั้ง MasterVolume = 0 และ MasterVolumeMuted = true ให้ทุกตัวโคลน",
+                                checked = settings.autoMuteAudio,
+                                onCheckedChange = onAutoMuteAudioChange,
+                                testTag = "toggle_mute_audio_switch"
+                            )
+                            FilledTonalButton(
+                                onClick = onApplyOptimizerNow,
+                                enabled = !isBusy,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("apply_optimizer_now_button"),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = CyanContainer,
+                                    contentColor = CyanSecondary
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.GridView,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("ปรับกราฟิกต่ำสุด & ปิดเสียงทุกตัวโคลนทันที")
+                            }
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ปิดเรนเดอร์ภาพ 3D (Set3dRenderingEnabled)",
+                                subtitle = "ลดภาระ GPU และแบตสูงสุด สคริปต์ยังทำงานปกติ",
+                                checked = settings.optDisable3dRender,
+                                onCheckedChange = { onUpdateResourceOption("disable3d", it) },
+                                testTag = "toggle_opt_disable_3d"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ล็อก FPS เอง (setfpscap)",
+                                subtitle = "ตั้งค่า FPS สูงสุดได้เอง 1–240 เพื่อประหยัดเครื่อง",
+                                checked = settings.optFpsCapEnabled,
+                                onCheckedChange = { onUpdateResourceOption("fpsCap", it) },
+                                testTag = "toggle_opt_fps_cap"
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = fpsDraft,
+                                    onValueChange = { raw ->
+                                        fpsDraft = raw.filter { it.isDigit() }.take(3)
+                                    },
+                                    label = { Text("จำนวน FPS (1–240)") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("input_fps_cap_value"),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                FilledTonalButton(
+                                    onClick = {
+                                        val parsed = fpsDraft.toIntOrNull()?.coerceIn(1, 240) ?: settings.optFpsCapValue
+                                        fpsDraft = parsed.toString()
+                                        onFpsCapValueChange(parsed)
+                                    },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("save_fps_cap_button"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = EmeraldContainer,
+                                        contentColor = EmeraldPrimary
+                                    )
+                                ) {
+                                    Text("บันทึก")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(3, 5, 10, 15, 20, 30, 60).forEach { preset ->
+                                    val selected = settings.optFpsCapValue == preset
+                                    OutlinedButton(
+                                        onClick = {
+                                            fpsDraft = preset.toString()
+                                            onFpsCapValueChange(preset)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(34.dp),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) EmeraldPrimary else OutlineSubtle.copy(alpha = 0.7f)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = "$preset FPS",
+                                            fontSize = 11.sp,
+                                            color = if (selected) EmeraldPrimary else TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "Potato Mode (ลดวัสดุ/ปิดเงา/เอฟเฟกต์)",
+                                subtitle = "ปรับ SmoothPlastic และปิด Decal/Texture/Particle",
+                                checked = settings.optPotatoMode,
+                                onCheckedChange = { onUpdateResourceOption("potato", it) },
+                                testTag = "toggle_opt_potato"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ล้างแรม Lua อัตโนมัติ (collectgarbage)",
+                                subtitle = "คืนหน่วยความจำที่ไม่ได้ใช้ทุก 30 วินาที",
+                                checked = settings.optPeriodicGc,
+                                onCheckedChange = { onUpdateResourceOption("gc", it) },
+                                testTag = "toggle_opt_gc"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ล้างเทกซ์เจอร์ & เสื้อผ้า/ของประดับ + ปิดเสียงในแมพ (Lua)",
+                                subtitle = "ล้าง MeshPart/SpecialMesh TextureID, ลบ Shirt/Pants/Accessory และหยุดเสียง Sound",
+                                checked = settings.optStripTexturesAndClothing,
+                                onCheckedChange = { onUpdateResourceOption("stripTextures", it) },
+                                testTag = "toggle_opt_strip_textures"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ลบ Sky/Atmosphere/Clouds + ปิดหญ้า/น้ำ (Lua)",
+                                subtitle = "บังคับ Compatibility, Brightness 0 และลดเอฟเฟกต์ Lighting/Terrain (วนลูปแบบหน่วงจังหวะกันค้าง)",
+                                checked = settings.optStripWorldLighting,
+                                onCheckedChange = { onUpdateResourceOption("stripWorld", it) },
+                                testTag = "toggle_opt_strip_world"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ล้างแคชตัวโคลนอัตโนมัติ (Root)",
+                                subtitle = "ลบเฉพาะ cache/code_cache/logs/http ไม่แตะคุกกี้หรือสคริปต์",
+                                checked = settings.optClearCache,
+                                onCheckedChange = { onUpdateResourceOption("clearCache", it) },
+                                testTag = "toggle_opt_clear_cache"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ปิดอนิเมชันระบบ Android (Root)",
+                                subtitle = "ตั้งค่า scale อนิเมชันหน้าต่างเป็น 0",
+                                checked = settings.optDisableAnimations,
+                                onCheckedChange = { onUpdateResourceOption("animations", it) },
+                                testTag = "toggle_opt_animations"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ปรับ DPI หน้าจอ (${settings.optDisplayDpi} dp) (Root)",
+                                subtitle = "คำนวณ wm density จากขนาดจอจริง (เหมือนตัวเลือกนักพัฒนา • คืนค่าเมื่อปิด)",
+                                checked = settings.optScaleDisplay,
+                                onCheckedChange = { onUpdateResourceOption("scaleDisplay", it) },
+                                testTag = "toggle_opt_scale_display"
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(400, 500, 600, 700).forEach { dpi ->
+                                    val selected = settings.optDisplayDpi == dpi
+                                    OutlinedButton(
+                                        onClick = { onDisplayDpiChange(dpi) },
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .height(34.dp)
+                                            .testTag("display_dpi_$dpi"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) EmeraldPrimary else OutlineSubtle.copy(alpha = 0.7f)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = "$dpi",
+                                            fontSize = 11.sp,
+                                            color = if (selected) EmeraldPrimary else TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ปิดอนิเมชันกระพริบจุดบนแถบลอย",
+                                subtitle = "ลดการใช้ CPU วาด UI ต่อเนื่องของแถบสถานะ Ice Cream",
+                                checked = settings.optDisableOverlayPulse,
+                                onCheckedChange = { onUpdateResourceOption("disableOverlayPulse", it) },
+                                testTag = "toggle_opt_disable_overlay_pulse"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ลดความถี่อ่านค่า CPU & แถบลอย (10 วิ / 3 วิ)",
+                                subtitle = "ลดการเรียกคำสั่ง su เพื่ออ่าน /proc/stat ถี่เกินไป",
+                                checked = settings.optSlowOverlayStats,
+                                onCheckedChange = { onUpdateResourceOption("slowOverlayStats", it) },
+                                testTag = "toggle_opt_slow_overlay_stats"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ลดความถี่ Heartbeat ในเกม (15 วิ)",
+                                subtitle = "ลดโหลด HTTP :8080 และ Lua ลง 3 เท่า (ยังต่ำกว่าตัดหลุด 90 วิ)",
+                                checked = settings.optSlowHeartbeat,
+                                onCheckedChange = { onUpdateResourceOption("slowHeartbeat", it) },
+                                testTag = "toggle_opt_slow_heartbeat"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ล็อก Refresh Rate จอเหลือ 60Hz (Root)",
+                                subtitle = "ลดความร้อน/GPU บนแท็บเล็ต 90Hz/120Hz (คืนค่าเดิมตอนกด Stop)",
+                                checked = settings.optLockRefreshRate,
+                                onCheckedChange = { onUpdateResourceOption("lockRefreshRate", it) },
+                                testTag = "toggle_opt_lock_refresh_rate"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ซ่อน UI เกมทั้งหมด/CoreGui + ย้ำปิด 3D (Lua)",
+                                subtitle = "ปิดแสดงผล PlayerGui ทุกอัน (Enabled=false) + Topbar + CoreGui และย้ำทุก 15 วิ",
+                                checked = settings.optHideCoreGuiAndReassert3d,
+                                onCheckedChange = { onUpdateResourceOption("hideCoreGuiAndReassert3d", it) },
+                                testTag = "toggle_opt_hide_coregui_reassert_3d"
+                            )
+                            HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.35f))
+                            ToggleOptionRow(
+                                title = "ลดความถี่เช็ก Watchdog (≥ 15 วิ)",
+                                subtitle = "ช่วยลดการใช้ CPU เบื้องหลังเมื่อเปิดหลายจอ",
+                                checked = settings.optLightWatchdog,
+                                onCheckedChange = { onUpdateResourceOption("lightWatchdog", it) },
+                                testTag = "toggle_opt_light_watchdog"
                             )
                         }
                     }
-                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
-                    ToggleOptionRow(
-                        title = "จัดขนาด & เรียงหน้าต่างทุกจออัตโนมัติ",
-                        subtitle = "เปิดโหมด Freeform ผ่าน Root และจัดเรียงจอเกมเป็นตารางพอดีจอเมื่อกดเปิด",
-                        checked = settings.autoTileWindows,
-                        onCheckedChange = onAutoTileWindowsChange,
-                        testTag = "toggle_auto_tile_switch"
-                    )
-                }
-                }
-            }
-
-            // Section 6: Auto Roblox Optimizer (Lowest Graphics & Mute Audio)
-            item(key = "section_optimizer") {
-                DimmedWhenLocked(locked = settings.followMaster) {
-                SectionCard(
-                    icon = Icons.Rounded.Tune,
-                    title = "ตั้งค่า Roblox อัตโนมัติ (ลดแลค/ปิดเสียง)",
-                    accent = CyanSecondary
-                ) {
-                    ToggleOptionRow(
-                        title = "กราฟิกต่ำสุดอัตโนมัติ (Quality Level 1)",
-                        subtitle = "ปรับค่าใน GlobalBasicSettings_13.xml และปิดเงา/เอฟเฟกต์ผ่านสคริปต์ Lua",
-                        checked = settings.autoLowGraphics,
-                        onCheckedChange = onAutoLowGraphicsChange,
-                        testTag = "toggle_low_graphics_switch"
-                    )
-                    HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
-                    ToggleOptionRow(
-                        title = "ปิดเสียงเกมอัตโนมัติ (Mute Audio)",
-                        subtitle = "ตั้ง MasterVolume = 0 และ MasterVolumeMuted = true ให้ทุกตัวโคลน",
-                        checked = settings.autoMuteAudio,
-                        onCheckedChange = onAutoMuteAudioChange,
-                        testTag = "toggle_mute_audio_switch"
-                    )
-                    FilledTonalButton(
-                        onClick = onApplyOptimizerNow,
-                        enabled = !isBusy,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("apply_optimizer_now_button"),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = CyanContainer,
-                            contentColor = CyanSecondary
-                        )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.GridView,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("ปรับกราฟิกต่ำสุด & ปิดเสียงทุกตัวโคลนทันที")
+                    if (settings.optScaleDisplay || settings.optDisableAnimations || settings.optLockRefreshRate || settings.ultraLowMode) {
+                        OutlinedButton(
+                            onClick = onResetDisplaySize,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp)
+                                .testTag("reset_display_size_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, CyanSecondary.copy(alpha = 0.7f))
+                        ) {
+                            Text(
+                                text = "คืนค่าขนาดหน้าจอและอนิเมชันเดิม",
+                                color = CyanSecondary
+                            )
+                        }
                     }
                 }
                 }
@@ -713,23 +1003,34 @@ fun SettingsScreen(
     }
 
     if (showLuaPreviewDialog) {
-        val previewCode = remember(settings.autoLowGraphics, settings.autoMuteAudio) {
+        val previewCode = remember(
+            settings.autoLowGraphics,
+            settings.autoMuteAudio,
+            settings.optDisable3dRender,
+            settings.optFpsCapEnabled,
+            settings.optFpsCapValue,
+            settings.optPotatoMode,
+            settings.optPeriodicGc,
+            settings.optStripTexturesAndClothing,
+            settings.optStripWorldLighting
+        ) {
             AutoexecInstaller.buildHeartbeatLuaScript(
                 autoLowGraphics = settings.autoLowGraphics,
-                autoMuteAudio = settings.autoMuteAudio
+                autoMuteAudio = settings.autoMuteAudio,
+                ultraLowMode = false,
+                disable3dRender = settings.optDisable3dRender,
+                fpsCapEnabled = settings.optFpsCapEnabled,
+                fpsCapValue = settings.optFpsCapValue,
+                potatoMode = settings.optPotatoMode,
+                periodicGc = settings.optPeriodicGc,
+                stripTexturesAndClothing = settings.optStripTexturesAndClothing,
+                stripWorldLighting = settings.optStripWorldLighting
             )
         }
         LuaPreviewDialog(
             code = previewCode,
             onDismiss = { showLuaPreviewDialog = false },
             onCopy = onCopyLuaScript
-        )
-    }
-
-    if (showFolderInspector) {
-        FolderInspectorDialog(
-            initialFolders = activeFolders,
-            onDismiss = { showFolderInspector = false }
         )
     }
 }
@@ -750,10 +1051,27 @@ private fun DimmedWhenLocked(
                 modifier = Modifier
                     .matchParentSize()
                     .pointerInput(Unit) {
-                        awaitPointerEventScope {
+                        val touchSlop = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
                             while (true) {
                                 val event = awaitPointerEvent()
-                                event.changes.forEach { it.consume() }
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: event.changes.firstOrNull()
+                                    ?: break
+                                val dx = change.position.x - down.position.x
+                                val dy = change.position.y - down.position.y
+                                if (abs(dy) > touchSlop && abs(dy) >= abs(dx)) {
+                                    // Let parent LazyColumn handle vertical scrolling undisturbed
+                                    break
+                                }
+                                if (!change.pressed || abs(dx) > touchSlop) {
+                                    // Absorb taps and horizontal drags so locked controls/sliders cannot be edited
+                                    event.changes.forEach { it.consume() }
+                                }
+                                if (event.changes.none { it.pressed }) {
+                                    break
+                                }
                             }
                         }
                     }

@@ -18,6 +18,7 @@ import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,10 +26,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.FolderOpen
@@ -47,6 +51,9 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
@@ -70,10 +77,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.CloneAccount
 import com.example.data.DeviceMode
+import com.example.service.WatchdogRuntimeHub
 import com.example.system.AutoexecInstaller
 import com.example.ui.MainViewModel
 import com.example.ui.components.CaramelPillButton
@@ -92,6 +102,9 @@ import com.example.ui.theme.BgChocolateSoft
 import com.example.ui.theme.BgObsidian
 import com.example.ui.theme.CaramelLight
 import com.example.ui.theme.CloneRejoinTheme
+import com.example.ui.theme.EmeraldPrimary
+import com.example.ui.theme.OnAccentDark
+import com.example.ui.theme.OutlineSubtle
 import com.example.ui.theme.SurfaceSlate
 import com.example.ui.theme.SurfaceSlateHigh
 import com.example.ui.theme.TextPrimary
@@ -125,9 +138,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        WatchdogRuntimeHub.setAppInForeground(true)
         if (viewModel.settings.value.deviceMode == DeviceMode.WORKER) {
             viewModel.refreshPermissionStates()
         }
+    }
+
+    override fun onPause() {
+        WatchdogRuntimeHub.setAppInForeground(false)
+        super.onPause()
     }
 }
 
@@ -142,7 +161,6 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
     val vaultEntries by viewModel.vaultEntries.collectAsStateWithLifecycle()
     val workerSnapshots by viewModel.workerSnapshots.collectAsStateWithLifecycle()
-    val keyRequests by viewModel.keyRequests.collectAsStateWithLifecycle()
     val syncStatusText by viewModel.syncStatusText.collectAsStateWithLifecycle()
     val isWatchdogRunning by viewModel.isWatchdogRunning.collectAsStateWithLifecycle()
     val isServerRunning by viewModel.isServerRunning.collectAsStateWithLifecycle()
@@ -153,12 +171,21 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     val activeCheckLabel by viewModel.activeCheckLabel.collectAsStateWithLifecycle()
     val activeCheckTimeMs by viewModel.activeCheckTimeMs.collectAsStateWithLifecycle()
     val isOverlayShowing by viewModel.isOverlayShowing.collectAsStateWithLifecycle()
+    val systemStats by viewModel.systemStats.collectAsStateWithLifecycle()
+    val cloneMetrics by viewModel.cloneMetrics.collectAsStateWithLifecycle()
+    val manuallyStoppedPackages by viewModel.manuallyStoppedPackages.collectAsStateWithLifecycle()
+    val screenThumbnails by viewModel.screenThumbnails.collectAsStateWithLifecycle()
+    val thumbnailTimestamps by viewModel.thumbnailTimestamps.collectAsStateWithLifecycle()
+    val virtualDisplayIds by viewModel.virtualDisplayIds.collectAsStateWithLifecycle()
+    val virtualDisplayStatus by viewModel.virtualDisplayStatus.collectAsStateWithLifecycle()
     val nowMs by viewModel.nowMs.collectAsStateWithLifecycle()
     val autoexecFolders by viewModel.autoexecFolders.collectAsStateWithLifecycle()
     val hasAllFilesAccess by viewModel.hasAllFilesAccess.collectAsStateWithLifecycle()
     val hasOverlayPermission by viewModel.hasOverlayPermission.collectAsStateWithLifecycle()
     val hasNotificationPermission by viewModel.hasNotificationPermission.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val isInstallingApk by viewModel.isInstallingApk.collectAsStateWithLifecycle()
+    val apkInstallProgress by viewModel.apkInstallProgress.collectAsStateWithLifecycle()
 
     val isMasterMode = settings.deviceMode == DeviceMode.MASTER
     var permissionDialogDismissed by rememberSaveable { mutableStateOf(false) }
@@ -172,9 +199,12 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
         )
     }
 
-    val runStartAndMinimize: () -> Unit = {
-        val started = viewModel.startAndLaunchAll()
-        if (started) {
+    var showStartPickerDialog by remember { mutableStateOf(false) }
+    var pendingStartPackages by remember { mutableStateOf<List<String>?>(null) }
+
+    val runStartAndMinimize: (List<String>?) -> Unit = { selected ->
+        val started = viewModel.startAndLaunchAll(selected)
+        if (started && !viewModel.settings.value.useVirtualDisplays) {
             (context as? Activity)?.moveTaskToBack(true)
         }
     }
@@ -183,7 +213,8 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         viewModel.refreshPermissionStates()
-        runStartAndMinimize()
+        runStartAndMinimize(pendingStartPackages)
+        pendingStartPackages = null
     }
 
     val autoNotifPermissionLauncher = rememberLauncherForActivityResult(
@@ -228,21 +259,33 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
         if (isMasterMode) masterTab = MasterTab.DASHBOARD else workerTab = WorkerTab.REJOIN
     }
 
-    val handleToggleWatchdog: () -> Unit = {
-        if (isWatchdogRunning) {
-            viewModel.toggleWatchdog()
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val proceedStartWithSelection: (List<String>) -> Unit = { selected ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
+                pendingStartPackages = selected
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             } else {
-                runStartAndMinimize()
+                runStartAndMinimize(selected)
             }
         } else {
-            runStartAndMinimize()
+            runStartAndMinimize(selected)
+        }
+    }
+
+    val handleToggleWatchdog: () -> Unit = {
+        if (isWatchdogRunning) {
+            viewModel.toggleWatchdog()
+        } else {
+            val enabledList = accounts.filter { it.enabled }
+            if (enabledList.isEmpty()) {
+                viewModel.startAndLaunchAll(emptyList())
+            } else {
+                showStartPickerDialog = true
+            }
         }
     }
 
@@ -318,7 +361,6 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             settings = settings,
                             workers = workerSnapshots,
                             vaultEntries = vaultEntries,
-                            keyRequests = keyRequests,
                             syncStatusText = syncStatusText,
                             nowMs = nowMs,
                             isBusy = isBusy,
@@ -327,14 +369,11 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onDeployAllFreeSlots = viewModel::deployAllFreeSlots,
                             onDeployEntry = viewModel::deployEntryToFreeSlot,
                             onRemoteLogoutSlot = viewModel::remoteLogoutSlot,
+                            onRemoteLogoutAll = viewModel::remoteLogoutAll,
                             onRemoteStartAll = viewModel::remoteStartAll,
                             onRemoteStopAll = viewModel::remoteStopAll,
                             onDeleteWorker = viewModel::removeWorkerSnapshot,
                             onFulfillWorkerRequest = viewModel::fulfillWorkerRequest,
-                            onSendKeyReply = viewModel::sendKeyReply,
-                            onCopyKeyLink = viewModel::copyKeyLinkToClipboard,
-                            onKeyLinkOpenError = viewModel::showNoticeMessage,
-                            onDismissKeyRequest = viewModel::dismissKeyRequest,
                             onAutoSendChange = viewModel::setAutoSendOnRequest,
                             onGoToSettings = { masterTab = MasterTab.SETTINGS },
                             onGoToVault = { masterTab = MasterTab.VAULT }
@@ -377,6 +416,13 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                         WorkerTab.REJOIN -> RejoinMonitorScreen(
                             accounts = accounts,
                             runtimeStates = runtimeStates,
+                            systemStats = systemStats,
+                            cloneMetrics = cloneMetrics,
+                            manuallyStoppedPackages = manuallyStoppedPackages,
+                            screenThumbnails = screenThumbnails,
+                            thumbnailTimestamps = thumbnailTimestamps,
+                            virtualDisplayIds = virtualDisplayIds,
+                            virtualDisplayStatus = virtualDisplayStatus,
                             settings = settings,
                             isWatchdogRunning = isWatchdogRunning,
                             isServerRunning = isServerRunning,
@@ -388,13 +434,29 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             logs = logs,
                             nowMs = nowMs,
                             onToggleWatchdog = handleToggleWatchdog,
+                            onToggleVirtualDisplays = viewModel::setUseVirtualDisplays,
                             onRejoinSingle = viewModel::rejoinSingle,
-                            onSendKeyLink = viewModel::sendKeyLinkFromClipboard,
-                            onCopyKeyLink = viewModel::copyWorkerKeyLink,
+                            onStopSingle = viewModel::stopSingle,
                             onTileWindows = viewModel::tileAllWindowsNow,
-                            onRefreshRoot = viewModel::refreshRootStatus,
+                            onRefreshRoot = {
+                                viewModel.refreshRootStatus()
+                                viewModel.refreshSessionStatsNow()
+                            },
+                            onCaptureThumbnails = viewModel::captureThumbnailsNow,
+                            onAutoScanAddClones = { viewModel.scanRobloxClones(autoTriggered = false) },
+                            isInstallingApk = isInstallingApk,
+                            apkInstallProgress = apkInstallProgress,
+                            onInstallApkUris = viewModel::installApksFromUris,
+                            onInstallApkUrl = viewModel::downloadAndInstallApkFromUrl,
+                            onFetchVirtualFrame = { pkg -> viewModel.fetchVirtualFrame(pkg, quality = 72) },
+                            onSendVirtualTap = viewModel::sendVirtualTap,
+                            onSendVirtualSwipe = viewModel::sendVirtualSwipe,
+                            onSendVirtualKey = viewModel::sendVirtualKey,
+                            onSendVirtualText = viewModel::sendVirtualText,
+                            onBringCloneToMainScreen = viewModel::bringCloneToMainScreen,
                             onClearLogs = viewModel::clearLogs,
                             onGoToAccounts = { workerTab = WorkerTab.ACCOUNTS },
+                            onGoToSettings = { workerTab = WorkerTab.SETTINGS },
                             modeSwitcher = modeSwitcherPill
                         )
 
@@ -411,7 +473,13 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             onLaunchDelayChange = viewModel::updateLaunchDelay,
                             onCheckMethodChange = viewModel::updateCheckMethod,
                             onEnableOverlayChange = viewModel::updateEnableOverlay,
+                            onUltraLowModeChange = viewModel::updateUltraLowMode,
+                            onUpdateResourceOption = viewModel::updateResourceOption,
+                            onFpsCapValueChange = viewModel::updateFpsCapValue,
+                            onDisplayDpiChange = viewModel::updateDisplayDpi,
+                            onResetDisplaySize = viewModel::resetDisplaySizeNow,
                             onAutoTileWindowsChange = viewModel::updateAutoTileWindows,
+                            onVirtualDisplayResolutionChange = viewModel::updateVirtualDisplayResolution,
                             onAutoLowGraphicsChange = viewModel::updateAutoLowGraphics,
                             onAutoMuteAudioChange = viewModel::updateAutoMuteAudio,
                             onCustomScriptChange = viewModel::updateCustomUserScript,
@@ -533,6 +601,160 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
             onDismiss = { permissionDialogDismissed = true }
         )
     }
+
+    if (showStartPickerDialog) {
+        val enabledAccounts = remember(accounts) { accounts.filter { it.enabled } }
+        StartClonePickerDialog(
+            enabledAccounts = enabledAccounts,
+            onDismiss = { showStartPickerDialog = false },
+            onConfirm = { selected ->
+                showStartPickerDialog = false
+                proceedStartWithSelection(selected)
+            }
+        )
+    }
+}
+
+@Composable
+private fun StartClonePickerDialog(
+    enabledAccounts: List<CloneAccount>,
+    onDismiss: () -> Unit,
+    onConfirm: (List<String>) -> Unit
+) {
+    var selectedSet by remember(enabledAccounts) {
+        mutableStateOf(enabledAccounts.map { it.packageName }.toSet())
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceSlate,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "เลือกจอที่จะเปิด (Start)",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "เลือกแล้ว ${selectedSet.size}/${enabledAccounts.size} จอ",
+                    color = TextSecondary,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(
+                        onClick = { selectedSet = enabledAccounts.map { it.packageName }.toSet() },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("เลือกทั้งหมด", color = EmeraldPrimary)
+                    }
+                    TextButton(
+                        onClick = { selectedSet = emptySet() },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("ล้างทั้งหมด", color = AmberWarning)
+                    }
+                }
+                HorizontalDivider(color = OutlineSubtle.copy(alpha = 0.5f))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    enabledAccounts.forEach { acc ->
+                        val checked = selectedSet.contains(acc.packageName)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selectedSet = if (checked) {
+                                        selectedSet - acc.packageName
+                                    } else {
+                                        selectedSet + acc.packageName
+                                    }
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = SurfaceSlateHigh,
+                            border = BorderStroke(
+                                1.dp,
+                                if (checked) EmeraldPrimary.copy(alpha = 0.55f)
+                                else OutlineSubtle.copy(alpha = 0.4f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        selectedSet = if (isChecked) {
+                                            selectedSet + acc.packageName
+                                        } else {
+                                            selectedSet - acc.packageName
+                                        }
+                                    },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = EmeraldPrimary,
+                                        checkmarkColor = OnAccentDark
+                                    )
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = acc.robloxUsername.ifBlank { acc.displayLabel },
+                                        color = TextPrimary,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = acc.packageName,
+                                        color = TextSecondary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val ordered = enabledAccounts
+                        .map { it.packageName }
+                        .filter { selectedSet.contains(it) }
+                    onConfirm(ordered)
+                },
+                enabled = selectedSet.isNotEmpty()
+            ) {
+                Text(
+                    text = "เริ่มเปิด (${selectedSet.size} จอ)",
+                    color = if (selectedSet.isNotEmpty()) EmeraldPrimary else TextSecondary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("ยกเลิก", color = TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable

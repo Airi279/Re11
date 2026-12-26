@@ -1,11 +1,13 @@
 package com.example.service
 
+import android.graphics.Bitmap
 import com.example.data.CloneAccount
+import com.example.data.CloneResourceMetrics
 import com.example.data.CloneRuntimeState
 import com.example.data.CloneStatus
 import com.example.data.HeartbeatPayload
-import com.example.data.KeyRequest
 import com.example.data.RejoinEventLog
+import com.example.data.SystemStatsSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,10 +57,29 @@ object WatchdogRuntimeHub {
     private val _syncStatusText = MutableStateFlow("")
     val syncStatusText: StateFlow<String> = _syncStatusText.asStateFlow()
 
-    private val _keyRequests = MutableStateFlow<List<KeyRequest>>(emptyList())
-    val keyRequests: StateFlow<List<KeyRequest>> = _keyRequests.asStateFlow()
+    private val _systemStats = MutableStateFlow(SystemStatsSnapshot())
+    val systemStats: StateFlow<SystemStatsSnapshot> = _systemStats.asStateFlow()
 
-    private val sentKeyLinks = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val _cloneMetrics = MutableStateFlow<Map<String, CloneResourceMetrics>>(emptyMap())
+    val cloneMetrics: StateFlow<Map<String, CloneResourceMetrics>> = _cloneMetrics.asStateFlow()
+
+    private val _manuallyStoppedPackages = MutableStateFlow<Set<String>>(emptySet())
+    val manuallyStoppedPackages: StateFlow<Set<String>> = _manuallyStoppedPackages.asStateFlow()
+
+    private val _screenThumbnails = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
+    val screenThumbnails: StateFlow<Map<String, Bitmap>> = _screenThumbnails.asStateFlow()
+
+    private val _thumbnailTimestamps = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val thumbnailTimestamps: StateFlow<Map<String, Long>> = _thumbnailTimestamps.asStateFlow()
+
+    private val _virtualDisplayIds = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val virtualDisplayIds: StateFlow<Map<String, Int>> = _virtualDisplayIds.asStateFlow()
+
+    private val _virtualDisplayStatus = MutableStateFlow("")
+    val virtualDisplayStatus: StateFlow<String> = _virtualDisplayStatus.asStateFlow()
+
+    private val _isAppInForeground = MutableStateFlow(true)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
 
     fun setWatchdogRunning(running: Boolean) {
         _isWatchdogRunning.value = running
@@ -92,18 +113,58 @@ object WatchdogRuntimeHub {
         _syncStatusText.value = text
     }
 
-    fun setKeyRequests(requests: List<KeyRequest>) {
-        _keyRequests.value = requests
+    fun setSystemStats(snapshot: SystemStatsSnapshot) {
+        _systemStats.value = snapshot
     }
 
-    fun recordSentKeyLink(packageName: String, link: String) {
-        if (link.isNotBlank()) sentKeyLinks[packageName] = link
+    fun setCloneMetrics(metrics: Map<String, CloneResourceMetrics>) {
+        _cloneMetrics.value = metrics
     }
 
-    fun getSentKeyLink(packageName: String): String = sentKeyLinks[packageName].orEmpty()
+    fun markManuallyStopped(packageName: String) {
+        _manuallyStoppedPackages.update { it + packageName }
+    }
 
-    fun clearSentKeyLink(packageName: String) {
-        sentKeyLinks.remove(packageName)
+    fun clearManuallyStopped(packageName: String) {
+        _manuallyStoppedPackages.update { it - packageName }
+    }
+
+    fun clearAllManuallyStopped() {
+        _manuallyStoppedPackages.value = emptySet()
+    }
+
+    fun updateScreenThumbnails(captured: Map<String, Bitmap>, timestampMs: Long = System.currentTimeMillis()) {
+        if (captured.isEmpty()) return
+        _screenThumbnails.update { current -> current + captured }
+        _thumbnailTimestamps.update { current ->
+            val updated = current.toMutableMap()
+            captured.keys.forEach { pkg -> updated[pkg] = timestampMs }
+            updated
+        }
+    }
+
+    fun setVirtualDisplayId(packageName: String, displayId: Int) {
+        _virtualDisplayIds.update { it + (packageName to displayId) }
+    }
+
+    fun removeVirtualDisplayId(packageName: String) {
+        _virtualDisplayIds.update { it - packageName }
+    }
+
+    fun clearVirtualDisplayIds() {
+        _virtualDisplayIds.value = emptyMap()
+    }
+
+    fun replaceVirtualDisplayIds(ids: Map<String, Int>) {
+        _virtualDisplayIds.value = ids
+    }
+
+    fun setVirtualDisplayStatus(status: String) {
+        _virtualDisplayStatus.value = status
+    }
+
+    fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
     }
 
     fun updateActiveCheck(label: String, timeMs: Long = System.currentTimeMillis()) {
@@ -162,24 +223,34 @@ object WatchdogRuntimeHub {
         }
     }
 
+    fun clearRuntimeForCookieSwap(packageName: String) {
+        _runtimeStates.update { map ->
+            val current = map[packageName] ?: CloneRuntimeState(packageName = packageName)
+            map + (packageName to current.copy(
+                status = CloneStatus.WAITING,
+                onlineUsername = "",
+                onlineUserId = "",
+                activePlaceId = "",
+                jobId = "",
+                lastHeartbeatMs = 0L,
+                lastLaunchMs = 0L
+            ))
+        }
+    }
+
     fun resolveTargetPackage(
         payload: HeartbeatPayload,
         enabledAccounts: List<CloneAccount>
     ): String? {
+        if (enabledAccounts.isEmpty()) return null
+
         if (payload.packageName.isNotBlank()) {
-            val exact = enabledAccounts.firstOrNull {
+            return enabledAccounts.firstOrNull {
                 it.packageName.equals(payload.packageName, ignoreCase = true)
-            }
-            if (exact != null) return exact.packageName
-            return payload.packageName
+            }?.packageName
         }
 
-        if (payload.username.isNotBlank()) {
-            enabledAccounts.firstOrNull {
-                it.robloxUsername.equals(payload.username, ignoreCase = true)
-            }?.let { return it.packageName }
-        }
-
+        // Prefer immutable Roblox userId over mutable username when matching accounts
         if (payload.userId.isNotBlank()) {
             enabledAccounts.firstOrNull {
                 it.robloxUserId == payload.userId
@@ -187,42 +258,44 @@ object WatchdogRuntimeHub {
         }
 
         val currentStates = _runtimeStates.value
-        val byRuntimeUser = currentStates.values.firstOrNull {
-            (payload.username.isNotBlank() && it.onlineUsername.equals(payload.username, ignoreCase = true)) ||
-                (payload.userId.isNotBlank() && it.onlineUserId == payload.userId)
+        if (payload.userId.isNotBlank()) {
+            val byRuntimeUserId = enabledAccounts.firstOrNull { acc ->
+                currentStates[acc.packageName]?.onlineUserId == payload.userId
+            }
+            if (byRuntimeUserId != null) return byRuntimeUserId.packageName
         }
-        if (byRuntimeUser != null) return byRuntimeUser.packageName
+
+        if (payload.username.isNotBlank()) {
+            enabledAccounts.firstOrNull {
+                it.robloxUsername.equals(payload.username, ignoreCase = true)
+            }?.let { return it.packageName }
+            val byRuntimeUsername = enabledAccounts.firstOrNull { acc ->
+                currentStates[acc.packageName]?.onlineUsername.equals(payload.username, ignoreCase = true)
+            }
+            if (byRuntimeUsername != null) return byRuntimeUsername.packageName
+        }
 
         if (enabledAccounts.size == 1) {
-            return enabledAccounts.first().packageName
+            val single = enabledAccounts.first()
+            val rtUid = currentStates[single.packageName]?.onlineUserId.orEmpty()
+            if (payload.userId.isBlank() || rtUid.isBlank() || rtUid == payload.userId) {
+                return single.packageName
+            }
+            return null
         }
 
         if (payload.placeId.isNotBlank()) {
             val matchingPlace = enabledAccounts.filter { it.placeId.contains(payload.placeId) }
-            if (matchingPlace.size == 1) return matchingPlace.first().packageName
-        }
-
-        // Final fallback: bind to the most recently launched waiting/key-required clone
-        // that doesn't already have an active different username attached
-        val now = payload.receivedAtMs
-        val candidate = enabledAccounts
-            .map { acc -> acc to currentStates[acc.packageName] }
-            .filter { (_, rt) ->
-                val userUnbound = rt?.onlineUsername.isNullOrBlank() ||
-                    rt?.onlineUsername.equals(payload.username, ignoreCase = true)
-                val staleHb = rt == null || rt.lastHeartbeatMs == 0L || (now - rt.lastHeartbeatMs) > 20_000L
-                val isAwaiting = rt == null ||
-                    rt.status == CloneStatus.WAITING ||
-                    rt.status == CloneStatus.KEY_REQUIRED
-                userUnbound && staleHb && isAwaiting
+            if (matchingPlace.size == 1) {
+                val match = matchingPlace.first()
+                val rtUid = currentStates[match.packageName]?.onlineUserId.orEmpty()
+                if (payload.userId.isBlank() || rtUid.isBlank() || rtUid == payload.userId) {
+                    return match.packageName
+                }
             }
-            .maxByOrNull { (_, rt) -> rt?.lastLaunchMs ?: 0L }
-            ?.first
-
-        if (candidate != null) {
-            return candidate.packageName
         }
 
+        // Do not guess across multiple clones by lastLaunchMs (prevents cross-clone status corruption)
         return null
     }
 
@@ -241,7 +314,23 @@ object WatchdogRuntimeHub {
         }
     }
 
+    fun recordDisconnect(targetPackage: String) {
+        _runtimeStates.update { map ->
+            val current = map[targetPackage] ?: CloneRuntimeState(packageName = targetPackage)
+            map + (targetPackage to current.copy(
+                status = CloneStatus.DISCONNECTED,
+                lastHeartbeatMs = 0L,
+                lastLaunchMs = 0L
+            ))
+        }
+    }
+
     fun removePackage(packageName: String) {
         _runtimeStates.update { it - packageName }
+        _cloneMetrics.update { it - packageName }
+        _manuallyStoppedPackages.update { it - packageName }
+        _screenThumbnails.update { it - packageName }
+        _thumbnailTimestamps.update { it - packageName }
+        _virtualDisplayIds.update { it - packageName }
     }
 }
