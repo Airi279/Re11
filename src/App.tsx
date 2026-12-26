@@ -13,6 +13,7 @@ import {
   Copy,
   Delete,
   Download,
+  Eye,
   FolderCog,
   FolderOpen,
   Keyboard,
@@ -189,6 +190,7 @@ export default function App() {
   const [accountsSection, setAccountsSection] = useState<'clones' | 'cookie' | 'vault'>('clones');
 
   const [isWatchdogRunning, setIsWatchdogRunning] = useState(true);
+  const [isOpenOnlyRunning, setIsOpenOnlyRunning] = useState(false);
   const [isServerRunning, setIsServerRunning] = useState(true);
   const [isRooted, setIsRooted] = useState(true);
   const [checkMethod, setCheckMethod] = useState<CheckMethod>('hybrid');
@@ -316,6 +318,7 @@ export default function App() {
   const handleToggleWatchdog = () => {
     if (isWatchdogRunning) {
       setIsWatchdogRunning(false);
+      setIsOpenOnlyRunning(false);
       setIsServerRunning(false);
       setShowOverlayBar(false);
       addLog('WATCHDOG', 'หยุดระบบเฝ้าดู Ice Cream แล้ว');
@@ -329,12 +332,45 @@ export default function App() {
     setShowStartPicker(true);
   };
 
+  const handleToggleOpenAllNoRejoin = () => {
+    if (isOpenOnlyRunning) {
+      setIsOpenOnlyRunning(false);
+      setIsWatchdogRunning(false);
+      setIsServerRunning(false);
+      setShowOverlayBar(false);
+      setClones((prev) =>
+        prev.map((c) =>
+          c.enabled ? { ...c, status: 'DISCONNECTED', lastSignalSec: null } : c
+        )
+      );
+      addLog('SYSTEM', 'สั่งปิดทุกจอแล้ว');
+      showToast('สั่งปิดทุกจอแล้ว');
+      return;
+    }
+    if (enabledClones.length === 0) {
+      showToast('ยังไม่มีตัวโคลนที่เปิดใช้งาน');
+      return;
+    }
+    setIsWatchdogRunning(false);
+    setIsOpenOnlyRunning(true);
+    setIsServerRunning(true);
+    if (enableOverlay) setShowOverlayBar(true);
+    setClones((prev) =>
+      prev.map((c) =>
+        c.enabled ? { ...c, status: 'WAITING', lastSignalSec: 0 } : c
+      )
+    );
+    addLog('SYSTEM', `เปิดจออย่างเดียว ${enabledClones.length} จอ (ไม่รีจอยอัตโนมัติ)`);
+    showToast(`กำลังเปิด ${enabledClones.length} จอ (ไม่รีจอยอัตโนมัติ)...`);
+  };
+
   const handleConfirmStartSelected = () => {
     if (selectedStartPkgs.length === 0) {
       showToast('กรุณาเลือกอย่างน้อย 1 จอที่จะเปิด');
       return;
     }
     setShowStartPicker(false);
+    setIsOpenOnlyRunning(false);
     setIsWatchdogRunning(true);
     setIsServerRunning(true);
     if (enableOverlay) setShowOverlayBar(true);
@@ -592,6 +628,27 @@ export default function App() {
                     <>
                       <Play className="w-3.5 h-3.5 fill-current" />
                       <span>Start</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleOpenAllNoRejoin}
+                  className={`h-[36px] px-3 rounded-full text-[11.5px] font-bold flex items-center gap-1 shrink-0 cursor-pointer border ${
+                    isOpenOnlyRunning
+                      ? 'bg-[#FB7185] border-transparent text-white'
+                      : 'bg-[#362017] border-[#4ADE80]/50 text-[#4ADE80] hover:bg-[#43291E]'
+                  }`}
+                >
+                  {isOpenOnlyRunning ? (
+                    <>
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      <span>ปิดทุกจอ</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>เปิดจอ (ไม่รีจอย)</span>
                     </>
                   )}
                 </button>

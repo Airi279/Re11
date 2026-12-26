@@ -79,6 +79,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val syncStatusText = WatchdogRuntimeHub.syncStatusText
 
     val isWatchdogRunning = WatchdogRuntimeHub.isWatchdogRunning
+    val isOpenOnlyRunning = WatchdogRuntimeHub.isOpenOnlyRunning
     val isServerRunning = WatchdogRuntimeHub.isServerRunning
     val isRooted = WatchdogRuntimeHub.isRooted
     val isLaunchingAll = WatchdogRuntimeHub.isLaunchingAll
@@ -293,6 +294,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleOpenAllNoRejoin(): Boolean {
+        return if (isOpenOnlyRunning.value) {
+            WatchdogForegroundService.stopWatchdog(appContext)
+            emitMessage("สั่งปิดทุกจอแล้ว")
+            false
+        } else {
+            val enabledList = accounts.value.filter { it.enabled }
+            if (enabledList.isEmpty()) {
+                emitMessage("ยังไม่มีตัวโคลนที่เปิดใช้งาน กรุณาไปเพิ่มในแท็บจัดการบัญชี")
+                return false
+            }
+            WatchdogForegroundService.openAllNoRejoin(appContext, enabledList.map { it.packageName })
+            emitMessage("กำลังเปิด ${enabledList.size} จอ (ไม่รีจอยอัตโนมัติ)...")
+            true
+        }
+    }
+
     fun startAndLaunchAll(selectedPackages: List<String>? = null): Boolean {
         val enabledList = accounts.value.filter { it.enabled }
         if (enabledList.isEmpty()) {
@@ -347,7 +365,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopSingle(packageName: String) {
-        if (isWatchdogRunning.value) {
+        if (isWatchdogRunning.value || isOpenOnlyRunning.value) {
             WatchdogForegroundService.stopSingle(appContext, packageName)
             emitMessage("กำลังสั่งหยุด $packageName...")
         } else {

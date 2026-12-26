@@ -163,6 +163,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
     val workerSnapshots by viewModel.workerSnapshots.collectAsStateWithLifecycle()
     val syncStatusText by viewModel.syncStatusText.collectAsStateWithLifecycle()
     val isWatchdogRunning by viewModel.isWatchdogRunning.collectAsStateWithLifecycle()
+    val isOpenOnlyRunning by viewModel.isOpenOnlyRunning.collectAsStateWithLifecycle()
     val isServerRunning by viewModel.isServerRunning.collectAsStateWithLifecycle()
     val isRooted by viewModel.isRooted.collectAsStateWithLifecycle()
     val isLaunchingAll by viewModel.isLaunchingAll.collectAsStateWithLifecycle()
@@ -286,6 +287,13 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
             } else {
                 showStartPickerDialog = true
             }
+        }
+    }
+
+    val handleToggleOpenAllNoRejoin: () -> Unit = {
+        val opened = viewModel.toggleOpenAllNoRejoin()
+        if (opened && !viewModel.settings.value.useVirtualDisplays) {
+            (context as? Activity)?.moveTaskToBack(true)
         }
     }
 
@@ -425,6 +433,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             virtualDisplayStatus = virtualDisplayStatus,
                             settings = settings,
                             isWatchdogRunning = isWatchdogRunning,
+                            isOpenOnlyRunning = isOpenOnlyRunning,
                             isServerRunning = isServerRunning,
                             isRooted = isRooted,
                             isLaunchingAll = isLaunchingAll,
@@ -434,6 +443,7 @@ private fun IceCreamRootApp(viewModel: MainViewModel) {
                             logs = logs,
                             nowMs = nowMs,
                             onToggleWatchdog = handleToggleWatchdog,
+                            onToggleOpenAllNoRejoin = handleToggleOpenAllNoRejoin,
                             onToggleVirtualDisplays = viewModel::setUseVirtualDisplays,
                             onRejoinSingle = viewModel::rejoinSingle,
                             onStopSingle = viewModel::stopSingle,

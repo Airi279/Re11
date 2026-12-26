@@ -24,6 +24,9 @@ object WatchdogRuntimeHub {
     private val _isWatchdogRunning = MutableStateFlow(false)
     val isWatchdogRunning: StateFlow<Boolean> = _isWatchdogRunning.asStateFlow()
 
+    private val _isOpenOnlyRunning = MutableStateFlow(false)
+    val isOpenOnlyRunning: StateFlow<Boolean> = _isOpenOnlyRunning.asStateFlow()
+
     private val _isServerRunning = MutableStateFlow(false)
     val isServerRunning: StateFlow<Boolean> = _isServerRunning.asStateFlow()
 
@@ -83,6 +86,10 @@ object WatchdogRuntimeHub {
 
     fun setWatchdogRunning(running: Boolean) {
         _isWatchdogRunning.value = running
+    }
+
+    fun setOpenOnlyRunning(running: Boolean) {
+        _isOpenOnlyRunning.value = running
     }
 
     fun setServerRunning(running: Boolean) {

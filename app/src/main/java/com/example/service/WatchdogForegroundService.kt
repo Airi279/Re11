@@ -63,6 +63,7 @@ class WatchdogForegroundService : Service() {
 
         const val ACTION_START = "com.example.action.START_WATCHDOG"
         const val ACTION_START_AND_LAUNCH = "com.example.action.START_AND_LAUNCH_ALL"
+        const val ACTION_OPEN_ALL_NO_REJOIN = "com.example.action.OPEN_ALL_NO_REJOIN"
         const val ACTION_STOP = "com.example.action.STOP_WATCHDOG"
         const val ACTION_LAUNCH_ALL = "com.example.action.LAUNCH_ALL"
         const val ACTION_REJOIN_ONE = "com.example.action.REJOIN_ONE"
@@ -78,6 +79,15 @@ class WatchdogForegroundService : Service() {
         fun startAndLaunchAll(context: Context, selectedPackages: List<String>? = null) {
             dispatch(context, Intent(context, WatchdogForegroundService::class.java).apply {
                 action = ACTION_START_AND_LAUNCH
+                if (selectedPackages != null) {
+                    putStringArrayListExtra(EXTRA_SELECTED_PACKAGES, ArrayList(selectedPackages))
+                }
+            })
+        }
+
+        fun openAllNoRejoin(context: Context, selectedPackages: List<String>? = null) {
+            dispatch(context, Intent(context, WatchdogForegroundService::class.java).apply {
+                action = ACTION_OPEN_ALL_NO_REJOIN
                 if (selectedPackages != null) {
                     putStringArrayListExtra(EXTRA_SELECTED_PACKAGES, ArrayList(selectedPackages))
                 }
@@ -307,10 +317,30 @@ class WatchdogForegroundService : Service() {
                 val selected = intent.getStringArrayListExtra(EXTRA_SELECTED_PACKAGES)
                 activeLaunchPackages = selected?.takeIf { it.isNotEmpty() }?.toSet()
                 WatchdogRuntimeHub.clearAllManuallyStopped()
+                WatchdogRuntimeHub.setOpenOnlyRunning(false)
                 ensureForegroundAndServer()
                 startWatchdogLoop(skipInitialTile = true)
                 startOverlayTicker()
                 startWorkerSyncLoop()
+                triggerLaunchAll(selected)
+            }
+
+            ACTION_OPEN_ALL_NO_REJOIN -> {
+                val selected = intent.getStringArrayListExtra(EXTRA_SELECTED_PACKAGES)
+                activeLaunchPackages = selected?.takeIf { it.isNotEmpty() }?.toSet()
+                WatchdogRuntimeHub.clearAllManuallyStopped()
+                watchdogJob?.cancel()
+                watchdogJob = null
+                workerSyncJob?.cancel()
+                workerSyncJob = null
+                WatchdogRuntimeHub.setWatchdogRunning(false)
+                WatchdogRuntimeHub.setOpenOnlyRunning(true)
+                WatchdogRuntimeHub.updateActiveCheck("โหมดเปิดจอ (ไม่รีจอย)")
+                acquireWakeLock()
+                ensureForegroundAndServer()
+                startOverlayTicker()
+                updateNotification("เปิดจออย่างเดียว • ไม่รีจอยอัตโนมัติ")
+                WatchdogRuntimeHub.addLog("SYSTEM", "เปิดจออย่างเดียว (ไม่รีจอยอัตโนมัติ)")
                 triggerLaunchAll(selected)
             }
 
@@ -374,6 +404,7 @@ class WatchdogForegroundService : Service() {
             }
 
             else -> {
+                WatchdogRuntimeHub.setOpenOnlyRunning(false)
                 ensureForegroundAndServer()
                 startWatchdogLoop()
                 startOverlayTicker()
@@ -1005,6 +1036,7 @@ class WatchdogForegroundService : Service() {
         forceStopClones: Boolean = false
     ) {
         WatchdogRuntimeHub.setWatchdogRunning(false)
+        WatchdogRuntimeHub.setOpenOnlyRunning(false)
         val needRestoreDisplay = displayTweaksApplied
         val needRestoreAnim = animTweaksApplied
         val needRestoreRefresh = refreshRateApplied

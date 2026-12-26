@@ -120,6 +120,7 @@ fun RejoinMonitorScreen(
     virtualDisplayStatus: String = "",
     settings: WatchdogSettings,
     isWatchdogRunning: Boolean,
+    isOpenOnlyRunning: Boolean = false,
     isServerRunning: Boolean,
     isRooted: Boolean?,
     isLaunchingAll: Boolean,
@@ -129,6 +130,7 @@ fun RejoinMonitorScreen(
     logs: List<RejoinEventLog>,
     nowMs: Long,
     onToggleWatchdog: () -> Unit,
+    onToggleOpenAllNoRejoin: () -> Unit = {},
     onToggleVirtualDisplays: (Boolean) -> Unit = {},
     onRejoinSingle: (String) -> Unit,
     onStopSingle: (String) -> Unit,
@@ -369,6 +371,15 @@ fun RejoinMonitorScreen(
                         borderColor = Color.Transparent,
                         onClick = onToggleWatchdog,
                         modifier = Modifier.testTag("toggle_watchdog_button")
+                    )
+                    ToolbarPillButton(
+                        text = if (isOpenOnlyRunning) "ปิดทุกจอ" else "เปิดจอ (ไม่รีจอย)",
+                        icon = if (isOpenOnlyRunning) Icons.Rounded.Stop else Icons.Rounded.Visibility,
+                        containerColor = if (isOpenOnlyRunning) CrimsonError else SurfaceSlateHigh,
+                        contentColor = if (isOpenOnlyRunning) Color.White else EmeraldPrimary,
+                        borderColor = if (isOpenOnlyRunning) Color.Transparent else EmeraldPrimary.copy(alpha = 0.5f),
+                        onClick = onToggleOpenAllNoRejoin,
+                        modifier = Modifier.testTag("toggle_open_only_button")
                     )
                     ToolbarPillButton(
                         text = if (settings.useVirtualDisplays) "Virtual: ON" else "Virtual: OFF",
