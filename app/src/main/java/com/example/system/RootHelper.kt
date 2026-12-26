@@ -204,6 +204,80 @@ object RootHelper {
         return runSuCommand(cmd, timeoutSec = 6L).exitCode == 0
     }
 
+    private const val VIRTUAL_OVERLAY_PREFS = "ice_virtual_overlay_prefs"
+    private val APPOPS_MODE_REGEX = Regex("""\b(allow|ignore|deny|default|foreground)\b""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Temporarily denies SYSTEM_ALERT_WINDOW for a clone launched onto a Virtual Display
+     * so App Cloner's built-in Floating App overlay cannot draw over Display 0.
+     * Persists the prior mode in SharedPreferences so it can always be restored safely.
+     * Returns true if the mode was changed right now.
+     */
+    @Synchronized
+    fun suppressOverlayForVirtual(context: Context, packageName: String): Boolean {
+        if (!isValidPackageName(packageName)) return false
+        val qPkg = shQuote(packageName)
+        val getRes = runSuCommand(
+            "appops get $qPkg SYSTEM_ALERT_WINDOW 2>/dev/null || cmd appops get $qPkg SYSTEM_ALERT_WINDOW 2>/dev/null",
+            timeoutSec = 4L
+        )
+        val currentMode = APPOPS_MODE_REGEX.find(getRes.output)?.groupValues?.getOrNull(1)?.lowercase()
+        if (currentMode == "ignore" || currentMode == "deny") {
+            return false
+        }
+        val prefs = context.getSharedPreferences(VIRTUAL_OVERLAY_PREFS, Context.MODE_PRIVATE)
+        if (!prefs.contains(packageName)) {
+            val modeToRestore = when (currentMode) {
+                "allow", "default", "foreground" -> currentMode
+                else -> "allow"
+            }
+            prefs.edit().putString(packageName, modeToRestore).apply()
+        }
+        val setRes = runSuCommand(
+            "appops set $qPkg SYSTEM_ALERT_WINDOW ignore 2>/dev/null || cmd appops set $qPkg SYSTEM_ALERT_WINDOW ignore 2>/dev/null",
+            timeoutSec = 4L
+        )
+        return setRes.exitCode == 0
+    }
+
+    /**
+     * Restores SYSTEM_ALERT_WINDOW modes previously suppressed for Virtual Display mode.
+     */
+    @Synchronized
+    fun restoreOverlayAfterVirtual(context: Context, packageNames: List<String>? = null): Int {
+        val prefs = context.getSharedPreferences(VIRTUAL_OVERLAY_PREFS, Context.MODE_PRIVATE)
+        val savedAll = prefs.all
+        if (savedAll.isEmpty()) return 0
+        val targets = if (packageNames != null) {
+            val allowed = packageNames.toSet()
+            savedAll.entries.filter { allowed.contains(it.key) }
+        } else {
+            savedAll.entries.toList()
+        }
+        if (targets.isEmpty()) return 0
+        val editor = prefs.edit()
+        val cmds = mutableListOf<String>()
+        var count = 0
+        for ((pkg, rawMode) in targets) {
+            if (!isValidPackageName(pkg)) {
+                editor.remove(pkg)
+                continue
+            }
+            val mode = (rawMode as? String)?.takeIf {
+                it == "allow" || it == "default" || it == "foreground"
+            } ?: "allow"
+            val qPkg = shQuote(pkg)
+            cmds.add("(appops set $qPkg SYSTEM_ALERT_WINDOW $mode 2>/dev/null || cmd appops set $qPkg SYSTEM_ALERT_WINDOW $mode 2>/dev/null || true)")
+            editor.remove(pkg)
+            count++
+        }
+        if (cmds.isNotEmpty()) {
+            runSuCommand(cmds.joinToString("; "), timeoutSec = 8L)
+        }
+        editor.apply()
+        return count
+    }
+
     private var savedAccelRotation: String? = null
     private var savedUserRotation: String? = null
     private var landscapeLocked = false

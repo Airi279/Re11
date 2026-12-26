@@ -1091,6 +1091,9 @@ class WatchdogForegroundService : Service() {
                 if (hadVirtualDisplays) {
                     runCatching { VirtualDisplayManager.destroyAllDisplays() }
                 }
+                if (forceStopClones && wasRooted != false) {
+                    runCatching { RootHelper.restoreOverlayAfterVirtual(applicationContext) }
+                }
             }
         }
         if (needRestoreDisplay || needRestoreAnim || needRestoreRefresh || needRestoreRotation) {
@@ -2299,9 +2302,16 @@ class WatchdogForegroundService : Service() {
                     vdRes,
                     enabledCountForVd
                 )
+                val overlaySuppressedNow = RootHelper.suppressOverlayForVirtual(applicationContext, pkg)
                 val needsMoveFromMain = previousVirtualDisplayId != targetVirtualDisplayId
-                if (isAutoRejoin || forceStopBeforeLaunch || needsMoveFromMain) {
+                if (isAutoRejoin || forceStopBeforeLaunch || needsMoveFromMain || overlaySuppressedNow) {
                     RootHelper.forceStopAndWait(pkg, maxWaitMs = 2000L)
+                }
+                if (overlaySuppressedNow) {
+                    WatchdogRuntimeHub.addLog(
+                        pkg,
+                        "ปิดสิทธิ์หน้าต่างลอย (SYSTEM_ALERT_WINDOW) ชั่วคราวเพื่อให้เปิดอยู่เฉพาะใน D$targetVirtualDisplayId"
+                    )
                 }
                 // Expand any leftover App Cloner floating-window XML bounds and turn off existing floating flags
                 RootHelper.applyAppClonerFloatingBounds(

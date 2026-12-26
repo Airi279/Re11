@@ -967,18 +967,19 @@ export default function App() {
                   const cleaned = raw.replace(/\n/g, ' ').replace(/\r/g, '').trim();
                   if (!cleaned) {
                     if (viewerLastSentText) {
+                      setViewerText(viewerLastSentText);
                       setViewerPendingAutoPaste(viewerLastSentText);
-                      setViewerSendStatus(null);
-                      showToast('พร้อมวาง 1 ที แตะช่องในจอโคลนให้กะพริบเพื่อวางออโต้');
+                      setViewerSendStatus('พร้อมวาง: แตะช่องในจอโคลนได้เลย');
+                      showToast('ดึงข้อความเดิมกลับมาแล้ว แตะช่องในจอโคลนเพื่อวาง');
                     }
                     return;
                   }
                   setViewerLastSentText(cleaned);
-                  setViewerPendingAutoPaste(null);
-                  setViewerText('');
+                  setViewerPendingAutoPaste(cleaned);
+                  // Keep all characters in viewerText so user can tap the clone spot or send again
                   const msg =
                     targetCount > 1
-                      ? `ส่งแล้ว ${targetCount}/${targetCount} จอ`
+                      ? `ส่งแล้ว ${targetCount}/${targetCount} จอ (แตะช่องอื่นเพื่อวางต่อได้)`
                       : singleSuccessMsg;
                   setViewerSendStatus(msg);
                   window.setTimeout(() => {
@@ -986,9 +987,9 @@ export default function App() {
                   }, 2400);
                   showToast(
                     targetCount > 1
-                      ? `ส่งข้อความ "${cleaned}" พร้อมกัน ${targetCount} จอ`
+                      ? `พร้อมวาง "${cleaned}" • แตะช่องในจอโคลน (${targetCount} จอ)`
                       : displayId !== null
-                        ? `ส่งข้อความ "${cleaned}" เข้าช่องที่กะพริบบน D${displayId}`
+                        ? `ส่ง "${cleaned}" แล้ว (ข้อความยังค้างอยู่ แตะช่องที่จะใส่ได้เลย)`
                         : 'พรีวิว: ต้องเปิด Virtual: ON ก่อนส่งข้อความ'
                   );
                 };
@@ -1211,11 +1212,6 @@ export default function App() {
                           <button
                             type="button"
                             onClick={async () => {
-                              if (viewerPendingAutoPaste) {
-                                setViewerPendingAutoPaste(null);
-                                setViewerSendStatus('ยกเลิกโหมดรอวางแล้ว');
-                                return;
-                              }
                               let clip = '';
                               try {
                                 clip = await navigator.clipboard.readText();
@@ -1228,14 +1224,14 @@ export default function App() {
                                 showToast('ไม่พบข้อความในคลิปบอร์ด (หรือเบราว์เซอร์จำกัดสิทธิ์)');
                                 return;
                               }
+                              setViewerText(cleaned);
                               setViewerLastSentText(cleaned);
                               setViewerPendingAutoPaste(cleaned);
-                              setViewerText('');
-                              setViewerSendStatus(null);
-                              showToast('พร้อมวาง 1 ที แตะช่องในจอโคลนเพื่อวางได้เลย');
+                              setViewerSendStatus('วางลงช่องแล้ว กดส่งหรือแตะช่องในจอโคลน');
+                              showToast('ดึงข้อความจากคลิปบอร์ดลงช่องแล้ว แตะช่องในจอโคลนเพื่อวาง');
                             }}
-                            title={viewerPendingAutoPaste ? 'ยกเลิกโหมดรอวาง' : 'เตรียมวาง 1 ที'}
-                            aria-label={viewerPendingAutoPaste ? 'ยกเลิกโหมดรอวาง' : 'เตรียมวาง 1 ที'}
+                            title="วางจากคลิปบอร์ดลงช่องข้อความ"
+                            aria-label="วางจากคลิปบอร์ดลงช่องข้อความ"
                             className={`w-[38px] h-[38px] rounded-full flex items-center justify-center shrink-0 cursor-pointer border transition ${
                               viewerPendingAutoPaste
                                 ? 'bg-[#E09145] text-[#160D09] border-[#FFF8E7]/50'

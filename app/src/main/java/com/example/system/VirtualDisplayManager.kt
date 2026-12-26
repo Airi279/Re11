@@ -444,9 +444,9 @@ object VirtualDisplayManager {
     /**
      * Suppresses soft keyboard popups caused by clone input fields on Virtual Displays:
      * - Re-applies WM IME hide policy on Android 11+ via daemon HIDE_IME when [reapplyPolicy] is true.
-     * - On Android 10 (where setDisplayImePolicy does not exist), checks `dumpsys input_method`
-     *   and stops the visible IME package only while it is actively shown, without sending
-     *   KEYCODE_BACK (so popups inside the clone remain open and the cursor stays focused).
+     * - On Android 10 (where setDisplayImePolicy does not exist), detects visible keyboard via
+     *   `dumpsys input_method` (`mInputShown=true`, `mIsInputViewShown=true`, or non-zero `mImeWindowVis`)
+     *   and stops the active IME package without sending KEYCODE_BACK so clone dialogs stay open.
      */
     suspend fun hideImeIfShown(
         excludePackage: String? = null,
@@ -460,14 +460,17 @@ object VirtualDisplayManager {
             val safeExclude = excludePackage?.takeIf { it.matches(Regex("^[A-Za-z0-9._]+$")) }
             val cmd = buildString {
                 append("IM=\$(dumpsys input_method 2>/dev/null); ")
-                append("if echo \"\$IM\" | grep -qE 'mInputShown=true|mIsInputViewShown=true'; then ")
-                append("DEF=\$(settings get secure default_input_method 2>/dev/null | cut -d/ -f1 | tr -d ' \\r\\n'); ")
-                append("case \"\$DEF\" in ''|android|com.android.systemui")
+                append("if echo \"\$IM\" | grep -qE 'mInputShown=true|mIsInputViewShown=true|mImeWindowVis=0x[1-9a-fA-F]'; then ")
+                append("IME_PKG=\$(settings get secure default_input_method 2>/dev/null | cut -d/ -f1 | tr -d ' \\r\\n'); ")
+                append("if [ -z \"\$IME_PKG\" ] || [ \"\$IME_PKG\" = \"null\" ]; then ")
+                append("IME_PKG=\$(echo \"\$IM\" | sed -n 's/.*mCurMethodId=\\([^/[:space:]]*\\).*/\\1/p' | head -n 1 | tr -d ' \\r\\n'); ")
+                append("fi; ")
+                append("case \"\$IME_PKG\" in ''|null|android|com.android.systemui")
                 if (!safeExclude.isNullOrBlank()) {
                     append('|').append(safeExclude)
                 }
                 append(") echo SKIP ;; ")
-                append("*) am force-stop \"\$DEF\" >/dev/null 2>&1 && echo KILLED || echo FAIL ;; ")
+                append("*) am force-stop \"\$IME_PKG\" >/dev/null 2>&1 && echo KILLED || echo FAIL ;; ")
                 append("esac; else echo HIDDEN; fi")
             }
             val res = RootHelper.runSuCommand(cmd, timeoutSec = 3L)

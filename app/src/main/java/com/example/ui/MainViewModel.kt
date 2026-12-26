@@ -407,15 +407,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setUseVirtualDisplays(enabled: Boolean) {
         viewModelScope.launch {
             repository.updateSettings { it.copy(useVirtualDisplays = enabled) }
-            if (!enabled && WatchdogRuntimeHub.virtualDisplayIds.value.isNotEmpty()) {
-                WatchdogRuntimeHub.clearVirtualDisplayIds()
+            if (!enabled) {
+                if (WatchdogRuntimeHub.virtualDisplayIds.value.isNotEmpty()) {
+                    WatchdogRuntimeHub.clearVirtualDisplayIds()
+                    withContext(Dispatchers.IO) {
+                        VirtualDisplayManager.destroyAllDisplays()
+                    }
+                }
                 withContext(Dispatchers.IO) {
-                    VirtualDisplayManager.destroyAllDisplays()
+                    RootHelper.restoreOverlayAfterVirtual(appContext)
                 }
             }
             emitMessage(
-                if (enabled) "เปิดโหมด Virtual Display แล้ว (กด Start / Rejoin เพื่อย้ายจอเข้าแท็บรีจอย)"
-                else "สลับกลับโหมดหน้าต่างลอย (App Cloner) แล้ว"
+                if (enabled) "เปิดโหมด Virtual Display แล้ว (กด Start / เปิดจอ เพื่อเปิดลงจอเสมือน)"
+                else "สลับกลับโหมดหน้าต่างลอย (App Cloner) และคืนสิทธิ์หน้าต่างลอยแล้ว"
             )
         }
     }

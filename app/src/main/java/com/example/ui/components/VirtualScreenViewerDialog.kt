@@ -276,11 +276,11 @@ fun VirtualScreenViewerDialog(
                 reapplyPolicy = true
             )
         }
-        // Guard while viewing/tapping clone (paused instantly when focusing Ice Cream's own text box)
+        // Guard while viewing/tapping clone (paused immediately when focusing Ice Cream's own text box)
         LaunchedEffect(isVirtualActive, blockCloneKeyboard, isTextFieldFocused) {
             if (!isVirtualActive || !blockCloneKeyboard || isTextFieldFocused) return@LaunchedEffect
             while (isActive) {
-                delay(550L)
+                delay(400L)
                 if (!isTextFieldFocused && blockCloneKeyboard) {
                     VirtualDisplayManager.hideImeIfShown(
                         excludePackage = context.packageName,
@@ -289,11 +289,11 @@ fun VirtualScreenViewerDialog(
                 }
             }
         }
-        // Aggressive dismiss right after tapping inside the clone (catches Android 10 fallback keyboard)
+        // Immediate dismiss burst right after tapping inside the clone (catches Android 10 fallback keyboard)
         LaunchedEffect(dialogView, cloneTapSeq, blockCloneKeyboard) {
             if (cloneTapSeq == 0 || !blockCloneKeyboard) return@LaunchedEffect
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            val delays = longArrayOf(60L, 160L, 320L, 560L)
+            val delays = longArrayOf(50L, 140L, 280L, 480L)
             for (waitMs in delays) {
                 delay(waitMs)
                 if (!isTextFieldFocused && blockCloneKeyboard) {
@@ -301,7 +301,7 @@ fun VirtualScreenViewerDialog(
                     imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
                     VirtualDisplayManager.hideImeIfShown(
                         excludePackage = context.packageName,
-                        reapplyPolicy = waitMs == 60L
+                        reapplyPolicy = waitMs == 50L
                     )
                 }
             }
@@ -762,22 +762,22 @@ fun VirtualScreenViewerDialog(
                 val sendTextPayload: (String, String) -> Unit = { raw, successMsg ->
                     val clean = raw.replace("\n", " ").replace("\r", "").trim()
                     if (clean.isEmpty()) {
-                        // Empty Send after a prior send arms single-shot tap-to-paste retry (no extra banner)
                         val retry = lastSentText
                         if (retry != null) {
+                            textInput = retry
                             pendingAutoPasteText = retry
                             keyboardController?.hide()
                             focusManager.clearFocus()
-                            sendStatus = null
+                            sendStatus = "พร้อมวาง: แตะช่องในจอโคลนได้เลย"
                         }
                     } else {
                         lastSentText = clean
-                        pendingAutoPasteText = null
+                        // Keep all characters in textInput and arm next tap inside the clone
+                        pendingAutoPasteText = clean
                         keyboardController?.hide()
                         focusManager.clearFocus()
-                        textInput = ""
                         val targets = effectiveTargets()
-                        // Send directly into the already-focused/blinking input box without re-tapping it
+                        // Send immediately into the currently focused box as well (if any)
                         touchChannel.trySend {
                             val okCount = coroutineScope {
                                 targets.map { targetPkg ->
@@ -787,11 +787,9 @@ fun VirtualScreenViewerDialog(
                                 }.awaitAll().count { it }
                             }
                             if (okCount == 0) {
-                                // Auto-arm single-shot retry on next tap if injection failed
-                                pendingAutoPasteText = clean
-                                sendStatus = "ส่งไม่เข้า แตะช่องที่จะวางอีกครั้งเพื่อวางออโต้ 1 ที"
+                                sendStatus = "แตะช่องที่จะใส่ในจอโคลนเพื่อวาง"
                             } else if (targets.size > 1) {
-                                sendStatus = "ส่งแล้ว $okCount/${targets.size} จอ"
+                                sendStatus = "ส่งแล้ว $okCount/${targets.size} จอ (แตะช่องอื่นเพื่อวางต่อได้)"
                             } else {
                                 sendStatus = successMsg
                             }
@@ -800,7 +798,7 @@ fun VirtualScreenViewerDialog(
                 }
 
                 val sendTextToTappedSpot: () -> Unit = {
-                    sendTextPayload(textInput, "ส่งเข้าช่องที่กำลังกะพริบแล้ว")
+                    sendTextPayload(textInput, "ส่งแล้ว (ข้อความยังค้างอยู่ กดแตะช่องที่จะใส่ได้เลย)")
                 }
 
                 // Quick text input bar: tap Paste to arm direct 1-shot tap-to-paste on the clone, OR type & press Send
@@ -859,11 +857,6 @@ fun VirtualScreenViewerDialog(
                             modifier = Modifier
                                 .size(44.dp)
                                 .clickable {
-                                    if (pendingAutoPasteText != null) {
-                                        pendingAutoPasteText = null
-                                        sendStatus = "ยกเลิกโหมดรอวางแล้ว"
-                                        return@clickable
-                                    }
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                     val clip = cm?.primaryClip
                                     val clipText = if (clip != null && clip.itemCount > 0) {
@@ -875,13 +868,13 @@ fun VirtualScreenViewerDialog(
                                     if (cleaned.isEmpty()) {
                                         sendStatus = "คลิปบอร์ดว่าง"
                                     } else {
-                                        // Arm single-shot auto-paste directly on the next clone tap (no extra banner)
+                                        // Put copied text straight into the input box so every character stays visible
+                                        textInput = cleaned
                                         lastSentText = cleaned
                                         pendingAutoPasteText = cleaned
-                                        textInput = ""
                                         keyboardController?.hide()
                                         focusManager.clearFocus()
-                                        sendStatus = null
+                                        sendStatus = "วางลงช่องแล้ว กดส่งหรือแตะช่องในจอโคลน"
                                     }
                                 }
                                 .testTag("viewer_paste_button")
@@ -889,7 +882,7 @@ fun VirtualScreenViewerDialog(
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentPaste,
-                                    contentDescription = if (isPasteArmed) "ยกเลิกโหมดรอวาง" else "เตรียมวาง 1 ที",
+                                    contentDescription = "วางจากคลิปบอร์ดลงช่องข้อความ",
                                     tint = if (isPasteArmed) OnAccentDark else CaramelLight,
                                     modifier = Modifier.size(20.dp)
                                 )
